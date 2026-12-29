@@ -9,7 +9,7 @@
   <zip-file>
     <pe-file path="FinceptTerminal.exe" product-name="Fincept Terminal" product-version="${version}"
              file-version="${version}" company-name="Fincept Corporation" original-filename="FinceptTerminal.exe">
-      <authenticode-sign description="Fincept Terminal" description-url="https://finceptterminal.ai" />
+      <authenticode-sign />
     </pe-file>
   </zip-file>
 </artifact-configuration>

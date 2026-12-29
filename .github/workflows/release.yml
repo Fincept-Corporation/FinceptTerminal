@@ -5,7 +5,8 @@ name: Release — Build All Installers
 #   • git tag push  (v*)  → builds installers, creates GH Release, updates README
 #   • workflow_dispatch   → manual run (skips release + README update);
 #                           "only: flatpak" builds just the Flatpak bundle,
-#                           "only: deb" just the Linux .deb (+ verify-deb)
+#                           "only: deb" just the Linux .deb (+ verify-deb),
+#                           "only: windows" just the Windows installer
 # Linux deliverables: the Flatpak (main) and the .deb. No AppImage / .rpm.
 # ─────────────────────────────────────────────────────────────────────────────
 on:
@@ -22,6 +23,7 @@ on:
           - all
           - flatpak
           - deb
+          - windows
 
 env:
   BUILD_TYPE: Release
@@ -43,7 +45,7 @@ jobs:
     name: Windows x64 Installer
     # A manual run may ask for one Linux package alone; tag pushes carry no
     # inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
     runs-on: windows-2022
 
     steps:
@@ -778,7 +780,7 @@ jobs:
     name: Linux x64 .deb
     # Manual runs: "all" and "deb" build it, "flatpak" does not. Tag pushes
     # carry no inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'flatpak'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'deb'
     runs-on: ubuntu-22.04
 
     steps:
@@ -2872,7 +2874,7 @@ jobs:
   build-flatpak:
     name: Linux x86_64 Flatpak
     # Manual runs: "all" and "flatpak" build it, "deb" does not.
-    if: github.event_name != 'workflow_dispatch' || inputs.only != 'deb'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'flatpak'
     runs-on: ubuntu-24.04
     # Cold build (see "Build Flatpak bundle" on why there is no cache): ~20 min
     # on 48 cores locally, so expect a few hours on a 4-vCPU hosted runner.

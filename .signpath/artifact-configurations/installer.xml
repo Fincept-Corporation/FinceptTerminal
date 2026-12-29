@@ -7,7 +7,7 @@
   <zip-file>
     <pe-file path="FinceptTerminal-${version}-windows-x64-setup.exe" product-name="Fincept Terminal"
              product-version="${version}">
-      <authenticode-sign description="Fincept Terminal Setup" description-url="https://finceptterminal.ai" />
+      <authenticode-sign />
     </pe-file>
   </zip-file>
 </artifact-configuration>
