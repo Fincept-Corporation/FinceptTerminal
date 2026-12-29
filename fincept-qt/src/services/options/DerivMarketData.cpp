@@ -88,7 +88,7 @@ double dmd_years(const QDateTime& base, const FreeExpiry& x) {
 /// every unit of strike. The median over all pairs of near strikes, so that single odd prices do not
 /// count. NaN with too few strikes, close to expiry (one tick would be a percent), or out of reason.
 double dmd_parity_rate(const FreeChain& c, const FreeExpiry& x) {
-    constexpr double kNear = 0.2, kMinYears = 14.0 / 365.0;
+    constexpr double kMinYears = 14.0 / 365.0;
     constexpr int kMinStrikes = 6, kMaxStrikes = 60;
     QVector<QPair<double, double>> points; // (strike, call - put)
     for (int i = x.begin; i + 1 < x.end; ++i) {
@@ -103,7 +103,10 @@ double dmd_parity_rate(const FreeChain& c, const FreeExpiry& x) {
     const double center = std::min_element(points.cbegin(), points.cend(), [](const auto& a, const auto& b) {
                               return std::fabs(a.second) < std::fabs(b.second);
                           })->first;
-    points.removeIf([center](const auto& p) { return std::fabs(p.first / center - 1.0) > kNear; });
+    points.removeIf([center](const QPair<double, double>& p) {
+        constexpr double kNear = 0.2;
+        return std::fabs(p.first / center - 1.0) > kNear;
+    });
     const int step = static_cast<int>(points.size()) / kMaxStrikes + 1;
     QVector<double> slopes;
     int used = 0;

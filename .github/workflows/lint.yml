@@ -453,7 +453,7 @@ jobs:
 
       - name: Configure (tests ON)
         run: |
-          cmake -S fincept-qt -B build-tests -G Ninja \
+          cmake -S fincept-qt -B fincept-qt/build/unit-tests -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" \
             -DFINCEPT_BUILD_TESTS=ON
@@ -463,7 +463,7 @@ jobs:
         run: |
           set -euo pipefail
           # A suite's target has the name of its test (fincept_add_test).
-          ctest --test-dir build-tests -N | sed -nE 's/^ *Test +#[0-9]+: +([A-Za-z0-9_]+) *$/\1/p' \
+          ctest --test-dir fincept-qt/build/unit-tests -N | sed -nE 's/^ *Test +#[0-9]+: +([A-Za-z0-9_]+) *$/\1/p' \
             | awk -v n="${PARTS}" -v p="${{ matrix.part }}" 'NR % n == p' > suites.txt
           echo "$(wc -l < suites.txt) suites"
           [ -s suites.txt ] || { echo "::error::no test suites were found"; exit 1; }
@@ -472,7 +472,7 @@ jobs:
         run: |
           set -o pipefail
           mapfile -t SUITES < suites.txt
-          cmake --build build-tests --parallel "$(nproc)" --target "${SUITES[@]}" -- -k 0 2>&1 | tee build.log
+          cmake --build fincept-qt/build/unit-tests --parallel "$(nproc)" --target "${SUITES[@]}" -- -k 0 2>&1 | tee build.log
 
       - name: All errors of the test build
         if: failure()
@@ -485,7 +485,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           set -o pipefail
-          ctest --test-dir build-tests --output-on-failure -R "^($(paste -sd'|' suites.txt))\$" 2>&1 | tee ctest.log
+          ctest --test-dir fincept-qt/build/unit-tests --output-on-failure -R "^($(paste -sd'|' suites.txt))\$" 2>&1 | tee ctest.log
 
       - name: All errors of the tests
         if: ${{ failure() && hashFiles('ctest.log') != '' }}

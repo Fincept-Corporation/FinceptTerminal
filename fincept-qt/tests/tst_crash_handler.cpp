@@ -33,6 +33,13 @@ int dig(int depth) {
     return g_deeper(depth + 1) + room[depth % 4096];
 }
 
+/// Addresses nothing is at, read at run time: a compiler that sees such a crash coming refuses it.
+volatile quintptr g_nowhere = 0;
+volatile int* bad_address(quintptr where) {
+    const volatile quintptr address = where;
+    return reinterpret_cast<volatile int*>(quintptr(address));
+}
+
 #ifdef Q_OS_WIN
 /// An exception somebody handles.
 void trip() {
@@ -57,9 +64,9 @@ int die(const QByteArray& how, const QString& folder) {
     LOG_INFO("Test", "the last line before the end");
     g_deeper = dig;
     if (how == "read")
-        return *reinterpret_cast<volatile int*>(0x10);
+        return *bad_address(0x10);
     if (how == "nowhere")
-        return reinterpret_cast<int (*volatile)(int)>(0)(1);
+        return reinterpret_cast<int (*)(int)>(quintptr(g_nowhere))(1);
     if (how == "stack")
         return dig(0);
     if (how == "stack of a thread")
@@ -69,8 +76,8 @@ int die(const QByteArray& how, const QString& folder) {
     if (how == "throw in a thread")
         std::thread([]() { throw std::runtime_error("nobody catches this"); }).join();
     if (how == "two at once") {
-        std::thread other([]() { *reinterpret_cast<volatile int*>(0x30) = 1; });
-        *reinterpret_cast<volatile int*>(0x30) = 1;
+        std::thread other([]() { *bad_address(0x30) = 1; });
+        *bad_address(0x30) = 1;
         other.join();
     }
     if (how == "abort")

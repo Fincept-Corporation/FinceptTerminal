@@ -75,7 +75,7 @@ QJsonObject order_row(int id, const char* side, const char* type, const char* st
                  {"listingExchange", "NASDAQ.NMS"},
                  {"timeInForce", "GTC"},
                  {"orderDesc", QStringLiteral("order %1").arg(id)},
-                 {"lastExecutionTime_r", 1702317649000}},
+                 {"lastExecutionTime_r", 1702317649000LL}},
                 more);
 }
 

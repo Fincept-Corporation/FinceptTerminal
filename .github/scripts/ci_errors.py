@@ -24,10 +24,18 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 def errors(text):
     seen, out = set(), []
-    for line in ANSI.sub("", text).splitlines():
-        line = line.rstrip()
-        if not ERROR.search(line):
+    lines = [line.rstrip() for line in ANSI.sub("", text).splitlines()]
+    for i, line in enumerate(lines):
+        if not ERROR.search(line) or line.endswith("***Not Run   0.00 sec"):
             continue
+        field = re.match(r"(.*: error: missing initializer for member )", line)
+        if field:  # one line for a place, not one for every field
+            if field[1] in seen:
+                continue
+            seen.add(field[1])
+        elif re.search(r"[/\\]include[/\\]\S*: (?:fatal )?error", line):  # in a header of Qt: who used it?
+            used = [x for x in lines[max(0, i - 25) : i] if re.search(r"(?:src|tests)/\S+:\d+:\d+", x)]
+            line += f"  <- {used[-1].strip()}" if used else ""
         # The runner's own prefix and the checkout folder say nothing about the error.
         short = re.sub(r"^::error[^:]*::", "", line)
         short = re.sub(r"\S*?fincept-qt[/\\](?=(?:src|tests|build|third_party)[/\\])", "", short)[:700]

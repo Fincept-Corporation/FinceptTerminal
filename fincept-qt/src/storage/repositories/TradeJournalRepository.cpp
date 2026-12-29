@@ -126,7 +126,7 @@ Result<void> TradeJournalRepository::add_fills(const QVector<services::journal::
 Result<void> TradeJournalRepository::remove_fills(const QVector<qint64>& ids) {
     QVector<QVariantList> rows;
     for (const qint64 id : ids)
-        rows.append({id});
+        rows.append(QVariantList{id});
     return write_all(QStringLiteral("DELETE FROM journal_fills WHERE id = ?"), rows);
 }
 

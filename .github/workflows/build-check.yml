@@ -1,0 +1,152 @@
+name: Build check
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Compiles and links the application for Linux and macOS on every push to main,
+# as release.yml does, and runs the self-tests. Development happens on Windows:
+# without this the first GCC and Apple Clang build of a change is the release
+# itself, and a published tag cannot be repaired in place.
+#
+# It keeps going after an error and lists all of them on the run's page
+# (ci_errors.py). The compiler caches have the keys of release.yml, so a release
+# that follows compiles little.
+# ─────────────────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'fincept-qt/src/**'
+      - 'fincept-qt/resources/**'
+      - 'fincept-qt/translations/**'
+      - 'fincept-qt/cmake/**'
+      - 'fincept-qt/CMakeLists.txt'
+      - '.github/workflows/build-check.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_TYPE: Release
+  QT_VERSION: "6.8.3"
+  QT_MODULES: "qtcharts qtwebsockets qtmultimedia qtwebengine qtwebchannel qtpositioning qtserialport"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-22.04
+            ccache: linux-x64-release
+            qt_arch: linux_gcc_64
+            qt_cache: qt-linux-x64-release
+            cmake_extra: "-DOPENSSL_ROOT_DIR=/usr"
+          - name: macOS arm64
+            os: macos-15
+            ccache: macos-arm64-release
+            qt_arch: clang_64
+            qt_cache: qt-macos-arm64-release
+            cmake_extra: "-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: ${{ matrix.ccache }}-${{ env.QT_VERSION }}
+          max-size: 500M
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo add-apt-repository universe -y
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            cmake ninja-build gcc-12 g++-12 \
+            libssl-dev \
+            libgl1-mesa-dev libglu1-mesa-dev \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev \
+            libxcb-cursor0 libxcb-cursor-dev libxcb-icccm4-dev libxcb-image0-dev \
+            libxcb-keysyms1-dev libxcb-randr0 libxcb-render-util0-dev \
+            libxcb-shape0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxcb-xinerama0-dev libxcb-xkb1 \
+            libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+            python3 python3-pip pkg-config
+          echo "CC=gcc-12"  >> "$GITHUB_ENV"
+          echo "CXX=g++-12" >> "$GITHUB_ENV"
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja cmake || brew upgrade ninja cmake || true
+
+      - name: Install Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: ${{ matrix.qt_arch }}
+          modules: ${{ env.QT_MODULES }}
+          cache: true
+          cache-key-prefix: ${{ matrix.qt_cache }}
+
+      - name: Install yt-dlp
+        run: pip install yt-dlp
+
+      # aqt ships CMake files for SQL drivers whose plugins it does not ship (release.yml).
+      - name: Remove dangling Qt SQL driver plugin CMake configs
+        run: |
+          for drv in QMYSQLDriverPlugin QPSQLDriverPlugin QODBCDriverPlugin QMimerSQLDriverPlugin; do
+            rm -fv "${QT_ROOT_DIR}/lib/cmake/Qt6Sql/Qt6${drv}"*.cmake || true
+          done
+
+      - name: Configure CMake
+        working-directory: fincept-qt
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFINCEPT_REQUIRE_BUNDLED_YTDLP=ON \
+            ${{ matrix.cmake_extra }}
+
+      - name: Build
+        working-directory: fincept-qt
+        run: |
+          set -o pipefail
+          cmake --build build --parallel "$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)" -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the build
+        if: failure()
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py build.log "the ${{ matrix.name }} build"
+
+      - name: Run self-tests (headless)
+        working-directory: fincept-qt
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          BINARY="build/FinceptTerminal"
+          [ -f "$BINARY" ] || BINARY="build/FinceptTerminal.app/Contents/MacOS/FinceptTerminal"
+          export LD_LIBRARY_PATH="${QT_ROOT_DIR}/lib:${LD_LIBRARY_PATH:-}"
+          bash ../.github/scripts/ci_app_checks.sh selftests "$BINARY" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        working-directory: fincept-qt
+        run: |
+          python3 ../.github/scripts/ci_errors.py selftests.log "the ${{ matrix.name }} self-tests"
+          if [ "$RUNNER_OS" = macOS ]; then sleep 30; python3 ../.github/scripts/crash_report_summary.py || true; fi

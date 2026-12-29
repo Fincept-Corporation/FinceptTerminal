@@ -74,7 +74,7 @@ void TstMarketProfile::initTestCase() {
 
 void TstMarketProfile::twenty_countries_have_their_own_profile() {
     for (const auto& c : kTmpCountries) {
-        const MarketProfile& p = market_profile(region_for_country(QString::fromLatin1(c.country)));
+        const MarketProfile p = market_profile(region_for_country(QString::fromLatin1(c.country)));
         QCOMPARE(p.id, QString::fromLatin1(c.region));
         QCOMPARE(p.country, QString::fromLatin1(c.country));
         QCOMPARE(p.base_currency, QString::fromLatin1(c.currency));

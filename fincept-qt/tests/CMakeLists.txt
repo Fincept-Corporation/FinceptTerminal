@@ -80,6 +80,12 @@ function(fincept_add_test _name)
     # matching target_include_directories(FinceptTerminal PRIVATE src).
     target_include_directories(${_name} PRIVATE "${PROJECT_SOURCE_DIR}/src")
 
+    # The suites fill in only the fields a case is about; the application's own code is held to
+    # -Wmissing-field-initializers in its own build.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+        target_compile_options(${_name} PRIVATE -Wno-missing-field-initializers)
+    endif()
+
     set_target_properties(${_name} PROPERTIES
         AUTOMOC ON            # Q_OBJECT test classes live in the .cpp (+ #include "<name>.moc")
         UNITY_BUILD OFF       # never batch test TUs, whatever the parent preset says

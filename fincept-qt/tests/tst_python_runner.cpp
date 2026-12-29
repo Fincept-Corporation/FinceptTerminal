@@ -328,8 +328,9 @@ void TstPythonRunner::without_an_interpreter_requests_are_answered_at_once() {
 void TstPythonRunner::a_run_stopped_by_a_repair_says_so() {
     start("stopped", false, "g_never");
     QTRY_COMPARE_WITH_TIMEOUT(runner().queue_state().running, 1, 60000);
-    const auto programs = fincept::process::running_from(QCoreApplication::applicationDirPath());
-    QCOMPARE(programs.size(), 1);
+    const auto of_ours = []() { return fincept::process::running_from(QCoreApplication::applicationDirPath()); };
+    QTRY_COMPARE_WITH_TIMEOUT(of_ours().size(), 1, 60000); // Linux confirms a start a moment later
+    const auto programs = of_ours();
     fincept::process::stop_tree(programs.first(), QStringLiteral("for a repair"));
     QTRY_COMPARE_WITH_TIMEOUT(finished_.size(), 1, 60000);
     QVERIFY(!finished_[0].ok);

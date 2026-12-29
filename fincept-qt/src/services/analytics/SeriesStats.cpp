@@ -120,9 +120,10 @@ QVector<double> serst_eigenvalues(QVector<QVector<double>> m) {
             }
         }
     }
-    QVector<double> out(n);
+    QVector<double> out;
+    out.reserve(m.size());
     for (int i = 0; i < n; ++i)
-        out[i] = m[i][i];
+        out.append(m[i][i]);
     return out;
 }
 

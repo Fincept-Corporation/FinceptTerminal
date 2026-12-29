@@ -216,7 +216,7 @@ class TstTableProfile : public QObject {
         Rng r{1};
         Rows rows;
         for (int i = 0; i < 200; ++i)
-            rows.append({100 + 15 * r.n()});
+            rows.append(QVector<QVariant>{100 + 15 * r.n()});
         rows[20][0] = 260.0;
         rows[77][0] = -45.0;
         rows[150][0] = 171.5;
@@ -245,7 +245,7 @@ class TstTableProfile : public QObject {
         Rng r{2};
         Rows rows;
         for (int i = 0; i < 300; ++i)
-            rows.append({std::exp(8 + 1.6 * r.n())});
+            rows.append(QVector<QVariant>{std::exp(8 + 1.6 * r.n())});
         rows[33][0] = 9e9;
         const TableProfile t = profile({"market value"}, rows);
         const Column& c = t.columns.first();
@@ -282,7 +282,7 @@ class TstTableProfile : public QObject {
         Rows rows;
         double price = 100;
         for (int i = 0; i < 400; ++i) {
-            rows.append({price});
+            rows.append(QVector<QVariant>{price});
             price *= std::exp(0.004 + 0.01 * r.n());
         }
         const double before = rows[120][0].toDouble();
@@ -302,7 +302,7 @@ class TstTableProfile : public QObject {
         Rng q{9};
         Rows loose;
         for (int i = 0; i < 400; ++i)
-            loose.append({100 + 15 * q.n()});
+            loose.append(QVector<QVariant>{100 + 15 * q.n()});
         QCOMPARE(profile({"x"}, loose).columns[0].spikes, 0);
     }
 
