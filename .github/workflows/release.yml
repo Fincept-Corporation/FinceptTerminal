@@ -6,7 +6,8 @@ name: Release — Build All Installers
 #   • workflow_dispatch   → manual run (skips release + README update);
 #                           "only: flatpak" builds just the Flatpak bundle,
 #                           "only: deb" just the Linux .deb (+ verify-deb),
-#                           "only: windows" just the Windows installer
+#                           "only: windows" just the Windows installer,
+#                           "only: macos" just the macOS installer
 # Linux deliverables: the Flatpak (main) and the .deb. No AppImage / .rpm.
 # ─────────────────────────────────────────────────────────────────────────────
 on:
@@ -24,6 +25,7 @@ on:
           - flatpak
           - deb
           - windows
+          - macos
 
 env:
   BUILD_TYPE: Release
@@ -1626,10 +1628,38 @@ jobs:
     name: macOS arm64 Installer
     # A manual run may ask for one Linux package alone; tag pushes carry no
     # inputs and always build everything.
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'macos'
     runs-on: macos-15
 
     steps:
+      # First, because it takes seconds: Apple cancels the app-specific password when the password of the
+      # account changes, and without this check the build finds out an hour later, at the notarization.
+      - name: Check the Apple sign-in
+        env:
+          APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if OUT="$(xcrun notarytool history --apple-id "$APPLE_ID" --team-id "$TEAM_ID" \
+                        --password "$NOTARY_PASSWORD" --output-format json 2>&1)"; then
+              echo "::notice::Apple accepts the sign-in for the notarization"
+              exit 0
+            fi
+            if grep -qiE '401|invalid credentials' <<< "$OUT"; then
+              echo "::error::Apple refuses the sign-in (401). Create a new app-specific password at https://account.apple.com and store it as the repository secret MACOS_NOTARY_PASSWORD"
+              exit 1
+            fi
+            if grep -qi 'agreement' <<< "$OUT"; then
+              echo "::error::A required Apple Developer agreement is missing or has expired: the account holder has to accept it at https://developer.apple.com/account"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          # Neither yes nor no (a network problem, say): the notarization itself decides.
+          echo "::warning::The Apple sign-in could not be checked: $(head -c 300 <<< "$OUT" | tr '\n' ' ')"
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
