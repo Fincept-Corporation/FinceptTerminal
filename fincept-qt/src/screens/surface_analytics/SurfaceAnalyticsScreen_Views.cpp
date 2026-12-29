@@ -40,8 +40,19 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 
 namespace fincept::surface {
+
+namespace {
+/// "M3", "+25M". Appended, not "M" + std::to_string(n): GCC 12 mistakes that for an overflow.
+std::string sav_label(const char* before, int n, const char* after = "") {
+    std::string label(before);
+    label += std::to_string(n);
+    label += after;
+    return label;
+}
+} // namespace
 
 using namespace fincept::ui;
 
@@ -183,7 +194,7 @@ void SurfaceAnalyticsScreen::update_chart() {
     auto fmt_contracts = [](const std::vector<int>& months) {
         std::vector<std::string> v;
         for (int m : months)
-            v.push_back("M" + std::to_string(m));
+            v.push_back(sav_label("M", m));
         return v;
     };
     // Fetched futures name their delivery months; the sample counts them.
@@ -381,13 +392,13 @@ void SurfaceAnalyticsScreen::update_chart() {
             case ChartType::CommodityForward:
                 r_labels = cmdty_fwd_data_.commodities;
                 for (int m : cmdty_fwd_data_.contract_months)
-                    c_labels.push_back("M" + std::to_string(m));
+                    c_labels.push_back(sav_label("M", m));
                 zptr = &cmdty_fwd_data_.z;
                 break;
             case ChartType::ContangoBackwardation:
                 r_labels = contango_data_.commodities;
                 for (int m : contango_data_.contract_months)
-                    c_labels.push_back("M" + std::to_string(m));
+                    c_labels.push_back(sav_label("M", m));
                 zptr = &contango_data_.z;
                 div = true;
                 break;
@@ -397,13 +408,13 @@ void SurfaceAnalyticsScreen::update_chart() {
                     c_labels = monetary_data_.step_labels; // fetched: contract months
                 } else {
                     for (int m : monetary_data_.meetings_ahead)
-                        c_labels.push_back("Mtg" + std::to_string(m));
+                        c_labels.push_back(sav_label("Mtg", m));
                 }
                 zptr = &monetary_data_.z;
                 break;
             case ChartType::ForwardRate:
                 for (int st : fwd_rate_data_.start_tenors)
-                    r_labels.push_back("+" + std::to_string(st) + "M");
+                    r_labels.push_back(sav_label("+", st, "M"));
                 for (int w : fwd_rate_data_.forward_periods)
                     c_labels.push_back(std::to_string(w) + "M");
                 zptr = &fwd_rate_data_.z;

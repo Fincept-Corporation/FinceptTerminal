@@ -285,12 +285,12 @@ void ActivityTab::update_flows() {
         return; // hidden, see update_view_state()
     // The last known values, as the bar above shows them: a price that is being refreshed is still a price.
     auto& hub = fincept::datahub::DataHub::instance();
-    const auto balance =
-        hub.peek_raw(QStringLiteral("wallet:balance:%1").arg(current_pubkey_)).value<fincept::wallet::WalletBalance>();
+    const QVariant known_balance = hub.peek_raw(QStringLiteral("wallet:balance:%1").arg(current_pubkey_));
+    const auto balance = known_balance.value<fincept::wallet::WalletBalance>();
     QHash<QString, double> price_usd;
     const auto look_up = [&hub, &price_usd](const QString& mint) {
-        const auto price =
-            hub.peek_raw(QStringLiteral("market:price:token:%1").arg(mint)).value<fincept::wallet::TokenPrice>();
+        const QVariant known = hub.peek_raw(QStringLiteral("market:price:token:%1").arg(mint));
+        const auto price = known.value<fincept::wallet::TokenPrice>();
         if (price.valid)
             price_usd.insert(mint, price.usd);
     };
