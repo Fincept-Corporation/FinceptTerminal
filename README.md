@@ -100,14 +100,14 @@ The data catalogue holds **205 connectors**; 144 of them work without an API key
 ## Install
 
 <!-- DOWNLOAD-TABLE-START -->
-Latest release: **v4.5.3** — [View all releases](https://github.com/Fincept-Corporation/FinceptTerminal/releases/tag/v4.5.3)
+Latest release: **v4.5.4** — [View all releases](https://github.com/Fincept-Corporation/FinceptTerminal/releases/tag/v4.5.4)
 
 | Platform | Download | Run |
 |----------|----------|-----|
-| **Windows x64** | [FinceptTerminal-Windows-x64-setup.exe](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-windows-x64-setup.exe) | Run installer → launch `FinceptTerminal.exe` |
-| **Linux x64 (Flatpak, any distribution)** | [FinceptTerminal-Linux-x86_64.flatpak](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-linux-x86_64.flatpak) | `flatpak install --user ./FinceptTerminal-*.flatpak` |
-| **Linux x64 (Ubuntu 22.04+ / Debian 12+)** | [FinceptTerminal-Linux-x64.deb](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-linux-x64.deb) | `sudo apt install ./FinceptTerminal-*.deb` |
-| **macOS Apple Silicon** | [FinceptTerminal-macOS-arm64.dmg](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-macos-arm64-setup.dmg) | Open DMG → drag to Applications |
+| **Windows x64** | [FinceptTerminal-Windows-x64-setup.exe](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-windows-x64-setup.exe) | Run installer → launch `FinceptTerminal.exe` |
+| **Linux x64 (Flatpak, any distribution)** | [FinceptTerminal-Linux-x86_64.flatpak](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-linux-x86_64.flatpak) | `flatpak install --user ./FinceptTerminal-*.flatpak` |
+| **Linux x64 (Ubuntu 22.04+ / Debian 12+)** | [FinceptTerminal-Linux-x64.deb](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-linux-x64.deb) | `sudo apt install ./FinceptTerminal-*.deb` |
+| **macOS Apple Silicon** | [FinceptTerminal-macOS-arm64.dmg](https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-macos-arm64-setup.dmg) | Open DMG → drag to Applications |
 <!-- DOWNLOAD-TABLE-END -->
 
 First start: create a free Fincept account, sign in, and let the setup install its own Python. Step by step: [install guide for Windows, macOS and Linux](docs/guides/install-fincept-terminal-windows-mac-linux.md).

@@ -1,28 +1,28 @@
 {
   "schema-version": 3,
-  "version": "4.5.3",
-  "release-url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/tag/v4.5.3",
-  "notes": "Fincept Terminal v4.5.3. Linux: the AppImage and .rpm builds are discontinued - if you use one, install the Flatpak (recommended) or the .deb from the release page.",
+  "version": "4.5.4",
+  "release-url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/tag/v4.5.4",
+  "notes": "Fincept Terminal v4.5.4. Linux: the AppImage and .rpm builds are discontinued - if you use one, install the Flatpak (recommended) or the .deb from the release page.",
   "assets": {
     "windows-x64-ifw": {
-      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-windows-x64-setup.exe",
-      "sha256": "63448df88a68fb428dbc0e0ff16c3410d957abdf0294ddb651ecdf3d6d6133e3",
-      "size": 203036372
+      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-windows-x64-setup.exe",
+      "sha256": "c288d7553e6c22f9925e18f23ada4f2c1318f787c29257822fa1777ec3f5681b",
+      "size": 224414041
     },
     "macos-arm64-dmg": {
-      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-macos-arm64-setup.dmg",
-      "sha256": "5667c58181dd5bafded8a2067d4afee2a8ddb3392f5a3af9496681b43553e3a4",
-      "size": 284645833
+      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-macos-arm64-setup.dmg",
+      "sha256": "228e574b182443e114e952173133990f3443be89f59be601d4c642f5043744c1",
+      "size": 310444101
     },
     "linux-x64-deb": {
-      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-linux-x64.deb",
-      "sha256": "8bc949f9c13e708e17c8d744946e369f7b7a3c6b4ce301b1af24f6f7062a6383",
-      "size": 188356284
+      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-linux-x64.deb",
+      "sha256": "5996d52e75d18c0ba4a541ed4004734fb07baf538bee213edb1b832561b07d64",
+      "size": 209016808
     },
     "linux-x64-flatpak": {
-      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.3/FinceptTerminal-4.5.3-linux-x86_64.flatpak",
-      "sha256": "f2a1b63f9fbc34aa22ded52a3e9c0fbe85678971278ddf0982fbeb3e2f21dce5",
-      "size": 68923920
+      "url": "https://github.com/Fincept-Corporation/FinceptTerminal/releases/download/v4.5.4/FinceptTerminal-4.5.4-linux-x86_64.flatpak",
+      "sha256": "c29a9855b6a7b514d0697ad5c85732d0e3b3e24d5bed5d3b1248feff0451c5f4",
+      "size": 89368696
     }
   }
 }
