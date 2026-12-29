@@ -154,8 +154,8 @@ void DerivDensityChart::paint_chart(QPainter& p, const QRectF& r) {
     p.drawPolyline(line);
 
     // Legend.
-    const QFont small = chart_style::axis_font();
-    const QFontMetricsF fm(small);
+    const QFont small_font = chart_style::axis_font();
+    const QFontMetricsF fm(small_font);
     const qreal row = r.top() + 4;
     qreal x = r.left() + 10;
     const auto entry = [&](const QPen& pen, const QString& text) {
@@ -164,7 +164,7 @@ void DerivDensityChart::paint_chart(QPainter& p, const QRectF& r) {
             return;
         p.setPen(pen);
         p.drawLine(QPointF(x, row + fm.height() / 2), QPointF(x + 18, row + fm.height() / 2));
-        p.setFont(small);
+        p.setFont(small_font);
         p.setPen(chart_style::axis_text_color());
         p.drawText(QRectF(x + 24, row, w, fm.height()), Qt::AlignLeft | Qt::AlignVCenter, text);
         x += 24 + w + 16;
@@ -183,7 +183,7 @@ void DerivDensityChart::paint_chart(QPainter& p, const QRectF& r) {
         const bool left = at - area.left() > area.right() - at;
         const QRectF box(left ? at - w - 3 : at + 3, area.bottom() - fm.height() - 3, w, fm.height());
         p.fillRect(box.adjusted(-1, 0, 1, 0), chartkit::with_alpha(QColor(colors::BG_SURFACE()), 0.72));
-        p.setFont(small);
+        p.setFont(small_font);
         p.setPen(chart_style::label_color());
         p.drawText(box, Qt::AlignCenter, text);
     }

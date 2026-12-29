@@ -739,10 +739,10 @@ void Builder::plan_rows(const QVector<QJsonObject>& rows, const QStringList& row
             const QJsonValue v = it.value();
             if (v.isObject()) {
                 const QJsonObject sub = v.toObject();
-                bool small = sub.size() <= 8;
-                for (auto s = sub.constBegin(); small && s != sub.constEnd(); ++s)
-                    small = rl_is_scalar(s.value());
-                if (small) {
+                bool is_small = sub.size() <= 8;
+                for (auto s = sub.constBegin(); is_small && s != sub.constEnd(); ++s)
+                    is_small = rl_is_scalar(s.value());
+                if (is_small) {
                     for (auto s = sub.constBegin(); s != sub.constEnd(); ++s)
                         add_col(k + QLatin1Char('.') + s.key(), humanize(k) + QStringLiteral(" · ") + humanize(s.key()));
                     continue;

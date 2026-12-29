@@ -193,17 +193,17 @@ void MultiStraddleChart::update_crosshair(const QPoint& widget_pos) {
         // Find the closest point in this selection to snap_ms.
         if (sel.points.isEmpty())
             continue;
-        int near = 0;
+        int nearest = 0;
         qint64 nd = std::numeric_limits<qint64>::max();
         for (int i = 0; i < sel.points.size(); ++i) {
             const qint64 d = std::abs(qint64(sel.points[i].ts_secs * 1000) - snap_ms);
             if (d < nd) {
                 nd = d;
-                near = i;
+                nearest = i;
             }
         }
         lines.append(QString("%1: %2").arg(sel.label, fincept::ui::formatting::price_with_symbol(
-                                                           sel.points.at(near).premium, fno_price_fmt(ccy_))));
+                                                          sel.points.at(nearest).premium, fno_price_fmt(ccy_))));
     }
     tooltip_->setText(lines.join("\n"));
     tooltip_->adjustSize();

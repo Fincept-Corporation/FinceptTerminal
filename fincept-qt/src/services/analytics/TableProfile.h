@@ -52,8 +52,8 @@ enum class CellDoubt {
     SheetError,   ///< "#DIV/0!"
     OtherReading, ///< only fits the other decimal sign, or the other order of day and month
     OtherUnit,    ///< another currency or percent sign than the rest of the column
-    Outlier,      ///< `far` = median distances from the median
-    Spike,        ///< `far` = usual steps, there and back
+    Outlier,      ///< `how_far` = median distances from the median
+    Spike,        ///< `how_far` = usual steps, there and back
     LoneZero,     ///< 0 in a column whose other values are nowhere near it
     LoneNegative, ///< the few values below 0 of a column that is otherwise above
     Repeated,     ///< the same key as an earlier row
@@ -64,7 +64,7 @@ struct DoubtfulCell {
     int column = -1;
     CellDoubt why = CellDoubt::NotTheKind;
     QString shown{}; ///< as it stands in the table
-    double far = kNoStat;
+    double how_far = kNoStat;
 };
 
 struct ColumnProfile {

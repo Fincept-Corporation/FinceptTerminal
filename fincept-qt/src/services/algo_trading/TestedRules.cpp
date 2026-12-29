@@ -205,10 +205,11 @@ bool rules_of_tested(const QString& engine, const QString& id, const QJsonObject
         return set({rule(roc, ">", num(level))}, {rule(roc, "<", num(-level))});
     }
     if (id == QLatin1String("dual_momentum") && !state) { // the other two rank a portfolio with it
-        const Operand near = over("ROC", p.whole({"shortLookback"}, 20));
-        const Operand far = over("ROC", p.whole({"longLookback"}, 60));
+        const Operand short_roc = over("ROC", p.whole({"shortLookback"}, 20));
+        const Operand long_roc = over("ROC", p.whole({"longLookback"}, 60));
         const double level = p.number({"threshold"}, 0.0);
-        return set({rule(near, ">", num(level)), rule(far, ">", num(level))}, {rule(near, "<", num(-level))});
+        return set({rule(short_roc, ">", num(level)), rule(long_roc, ">", num(level))},
+                   {rule(short_roc, "<", num(-level))});
     }
     if (id == QLatin1String("breakout")) {
         if (btp && p.number({"atrStop", "atrMult"}, 1.5) > 0)

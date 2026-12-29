@@ -108,9 +108,9 @@ void PolymarketOfferChart::paint_chart(QPainter& p, const QRectF& r) {
     chart_style::draw_value_axis(p, f.plot, f.x_ticks, f.x_lo, f.x_hi, Qt::Horizontal,
                                  [&f](double v) { return pmoc_chance(v, f.x_decimals); });
 
-    const QFont small = chart_style::axis_font();
-    const QFontMetricsF fm(small);
-    p.setFont(small);
+    const QFont small_font = chart_style::axis_font();
+    const QFontMetricsF fm(small_font);
+    p.setFont(small_font);
     p.setPen(chart_style::muted_color());
     p.drawText(QRectF(r.left() + 6, r.top() + 2, r.width() - 12, fm.height()), Qt::AlignLeft | Qt::AlignVCenter,
                tr("Contracts on offer") + QStringLiteral(" ↑"));

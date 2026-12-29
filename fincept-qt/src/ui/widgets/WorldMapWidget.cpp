@@ -1158,9 +1158,9 @@ void WorldMapWidget::draw_chrome(QPainter& p) {
             p.drawLine(QPointF(c.x(), c.y() - h), QPointF(c.x(), c.y() + h));
     }
 
-    const QFont small = fonts::font(-4);
-    const QFontMetricsF fm(small);
-    p.setFont(small);
+    const QFont small_font = fonts::font(-4);
+    const QFontMetricsF fm(small_font);
+    p.setFont(small_font);
 
     // Scale bar (bottom-left), measured at the centre latitude.
     {
@@ -1213,7 +1213,7 @@ void WorldMapWidget::draw_chrome(QPainter& p) {
         p.setFont(f);
         p.setPen(pal_.chrome_text);
         p.drawText(box, Qt::AlignCenter, shown);
-        p.setFont(small);
+        p.setFont(small_font);
     };
     const QString status = status_text();
     if (!status.isEmpty())

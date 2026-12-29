@@ -410,9 +410,11 @@ void RunStatusBar::Impl::refresh() {
                                                      nullptr, r->credits_unreported);
         }
         const bool stopped = r->status == agt::RunStatus::BudgetStopped;
-        const bool near = r->budget.max_credits > 0 && r->credits_spent >= 0.8 * r->budget.max_credits;
+        const bool near_limit = r->budget.max_credits > 0 && r->credits_spent >= 0.8 * r->budget.max_credits;
         bar->set_item(rsb_id(kRsbCredits), RunStatusBar::tr("CREDITS %1").arg(credits),
-                      stopped ? SB::Tone::Danger : near ? SB::Tone::Warn : SB::Tone::Normal);
+                      stopped      ? SB::Tone::Danger
+                      : near_limit ? SB::Tone::Warn
+                                   : SB::Tone::Normal);
         bar->set_tooltip(rsb_id(kRsbCredits), credits_tip);
 
         bar->set_text(rsb_id(kRsbElapsed),

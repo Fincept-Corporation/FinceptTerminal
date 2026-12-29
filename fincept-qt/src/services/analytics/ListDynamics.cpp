@@ -466,18 +466,18 @@ QVector<ListFact> list_facts(const ListState& state, const ListTogether& togethe
         f.n = state.unusual;
         f.m = state.judged;
     }
-    const ListName* far = nullptr;
+    const ListName* farthest = nullptr;
     for (const ListName& n : state.names) {
         if (n.today.known() && std::abs(n.today.times) > kOutOfLine &&
-            (!far || std::abs(n.today.times) > std::abs(far->today.times)))
-            far = &n;
+            (!farthest || std::abs(n.today.times) > std::abs(farthest->today.times)))
+            farthest = &n;
     }
-    if (far) {
-        ListFact& f = add(Kind::FurthestOut, std::abs(far->today.times) >= 3 ? 65 : 50);
-        f.names = QStringList{far->symbol};
-        f.a = far->today.move;
-        f.b = far->today.times;
-        f.n = std::max(0, far->today.place - 1);
+    if (farthest) {
+        ListFact& f = add(Kind::FurthestOut, std::abs(farthest->today.times) >= 3 ? 65 : 50);
+        f.names = QStringList{farthest->symbol};
+        f.a = farthest->today.move;
+        f.b = farthest->today.times;
+        f.n = std::max(0, farthest->today.place - 1);
     }
 
     // Who leads, and whose last month contradicts its quarter: by more than names usually are apart, so that

@@ -113,8 +113,8 @@ void Gauge::paint_chart(QPainter& p, const QRectF& r) {
 }
 
 void Gauge::paint_semicircle(QPainter& p, const QRectF& r) {
-    const QFont small = chart_style::font(-4);
-    const QFontMetricsF sfm(small);
+    const QFont small_font = chart_style::font(-4);
+    const QFontMetricsF sfm(small_font);
     const qreal label_h = show_range_labels_ ? sfm.height() + 4 : 0;
     const qreal radius = std::max<qreal>(10, std::min(r.width() / 2.0 - 4, r.height() - label_h - 6));
     const QPointF c(r.center().x(), r.top() + 4 + radius);
@@ -165,13 +165,13 @@ void Gauge::paint_semicircle(QPainter& p, const QRectF& r) {
     p.setPen(QColor(colors::TEXT_PRIMARY()));
     p.drawText(QRectF(c.x() - radius, text_bottom - vfm.height(), 2 * radius, vfm.height()), Qt::AlignCenter, text);
     if (!caption_.isEmpty()) {
-        p.setFont(small);
+        p.setFont(small_font);
         p.setPen(value_color());
         p.drawText(QRectF(c.x() - radius, text_bottom, 2 * radius, sfm.height()), Qt::AlignCenter,
                    sfm.elidedText(caption_, Qt::ElideRight, 2 * (track_r - track_w)));
     }
     if (show_range_labels_) {
-        p.setFont(small);
+        p.setFont(small_font);
         p.setPen(chart_style::axis_text_color());
         const qreal y = c.y() + 4;
         const QString lo = format_value(min_);
@@ -182,8 +182,8 @@ void Gauge::paint_semicircle(QPainter& p, const QRectF& r) {
 }
 
 void Gauge::paint_linear(QPainter& p, const QRectF& r) {
-    const QFont small = chart_style::font(-4);
-    const QFontMetricsF sfm(small);
+    const QFont small_font = chart_style::font(-4);
+    const QFontMetricsF sfm(small_font);
     const QFont vf = chart_style::font(-2, QFont::Bold);
     const QFontMetricsF vfm(vf);
     const qreal track_h = 8;
@@ -226,13 +226,13 @@ void Gauge::paint_linear(QPainter& p, const QRectF& r) {
     p.setPen(QColor(colors::TEXT_PRIMARY()));
     p.drawText(QRectF(tx, top, tw + 1, vfm.height()), Qt::AlignLeft | Qt::AlignVCenter, text);
     if (!caption_.isEmpty()) {
-        p.setFont(small);
+        p.setFont(small_font);
         p.setPen(value_color());
         p.drawText(QRectF(tx + tw + 6, top, cw, vfm.height()), Qt::AlignLeft | Qt::AlignVCenter, caption_);
     }
 
     // Range labels and zone labels under the track.
-    p.setFont(small);
+    p.setFont(small_font);
     const qreal ly = track.bottom() + 4;
     QVector<QRectF> taken;
     if (show_range_labels_) {

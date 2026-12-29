@@ -70,7 +70,8 @@ ArbitrageCheck butterfly_check(const SviParams& p, double k_lo, double k_hi, int
 
 /// Calendar check between a nearer slice (T1) and a later one (T2 > T1): the later
 /// total variance must not fall below the nearer one at any k of the grid.
-ArbitrageCheck calendar_check(const SviParams& near, const SviParams& far, double k_lo, double k_hi, int n = 101);
+ArbitrageCheck calendar_check(const SviParams& near_expiry, const SviParams& far_expiry, double k_lo, double k_hi,
+                              int n = 101);
 
 /// One option of a smile: strike, log-moneyness against the expiry forward, implied
 /// vol (decimal) and the forward (undiscounted) delta of THAT option (call > 0, put < 0).

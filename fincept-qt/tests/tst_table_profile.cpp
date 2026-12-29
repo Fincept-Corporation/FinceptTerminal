@@ -236,7 +236,7 @@ class TstTableProfile : public QObject {
         QCOMPARE(c.distinct, 200);
         QCOMPARE(rows_of(t, CellDoubt::LoneNegative), QVector<int>{77});
         QCOMPARE(rows_of(t, CellDoubt::Outlier), (QVector<int>{20, 150}));
-        NEAR(t.doubts.first().far, 15.619224668, 1e-8);                        // the farthest first
+        NEAR(t.doubts.first().how_far, 15.619224668, 1e-8);                        // the farthest first
         QCOMPARE(std::accumulate(c.bars.cbegin(), c.bars.cend(), 0), 200 - 1); // without the lone negative
         QVERIFY(c.bars_from > 42 && c.bars_to < 158);
     }
@@ -291,7 +291,7 @@ class TstTableProfile : public QObject {
         QCOMPARE(t.columns[0].outliers, 0);
         QCOMPARE(t.columns[0].spikes, 1);
         QCOMPARE(rows_of(t, CellDoubt::Spike), QVector<int>{120});
-        QVERIFY(t.doubts.first().far > 20);
+        QVERIFY(t.doubts.first().how_far > 20);
         rows[120][0] = before;
         QCOMPARE(profile({"close"}, rows).columns[0].spikes, 0);
         // A real change of level does not come back.

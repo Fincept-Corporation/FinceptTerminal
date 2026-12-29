@@ -193,21 +193,21 @@ QVector<InternalsFact> internals_facts(const Internals& in) {
         lag.a = worst->median_vs_50;
         lag.n = worst->assets;
     }
-    QVector<TrendPosition> far;
+    QVector<TrendPosition> stretched;
     for (const TrendPosition& t : in.names) {
         if (t.counts && std::isfinite(t.vs_50) && t.vs_50 > kIntrStretched)
-            far.append(t);
+            stretched.append(t);
     }
-    if (!far.isEmpty()) {
-        std::stable_sort(far.begin(), far.end(),
+    if (!stretched.isEmpty()) {
+        std::stable_sort(stretched.begin(), stretched.end(),
                          [](const TrendPosition& x, const TrendPosition& y) { return x.vs_50 > y.vs_50; });
         QStringList names;
-        for (int i = 0; i < far.size() && i < 3; ++i)
-            names.append(far.at(i).name.isEmpty() ? far.at(i).symbol : far.at(i).name);
+        for (int i = 0; i < stretched.size() && i < 3; ++i)
+            names.append(stretched.at(i).name.isEmpty() ? stretched.at(i).symbol : stretched.at(i).name);
         InternalsFact& f = add(Kind::Stretched, 35);
-        f.n = static_cast<int>(far.size());
+        f.n = static_cast<int>(stretched.size());
         f.name = names.join(QStringLiteral(", "));
-        f.a = far.first().vs_50;
+        f.a = stretched.first().vs_50;
     }
     if (in.quoted >= kIntrMinShare) {
         const double share = in.share_up();

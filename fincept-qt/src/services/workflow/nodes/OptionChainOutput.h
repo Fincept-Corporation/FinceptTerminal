@@ -72,11 +72,11 @@ inline QJsonObject output(const services::options::market::FreeChain& chain, con
     } else if (expiry != QLatin1String("all")) {
         const qsizetype at = expirations.indexOf(expiry);
         if (at < 0) {
-            const QString near = QStringList(expirations.mid(std::max<qsizetype>(0, expirations.size() - 12)))
-                                     .join(QStringLiteral(", "));
+            const QString nearest = QStringList(expirations.mid(std::max<qsizetype>(0, expirations.size() - 12)))
+                                        .join(QStringLiteral(", "));
             *error = partial ? tr("No %1 options expire on %2 among the %3 nearest expirations. The last of them: %4")
-                                   .arg(symbol, expiry, QString::number(chain.partial_loaded), near)
-                             : tr("No %1 options expire on %2. Available: %3").arg(symbol, expiry, near);
+                                   .arg(symbol, expiry, QString::number(chain.partial_loaded), nearest)
+                             : tr("No %1 options expire on %2. Available: %3").arg(symbol, expiry, nearest);
             return {};
         }
         alive = {alive.at(at)};

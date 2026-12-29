@@ -110,9 +110,9 @@ inline QDateTime minute_bar_start(const QDateTime& time, int minutes, int opens)
 }
 
 /// Bars of `minutes` made of smaller ones, oldest first.
-inline QVector<BrokerCandle> wider_bars(const QVector<BrokerCandle>& small, int minutes, int opens) {
+inline QVector<BrokerCandle> wider_bars(const QVector<BrokerCandle>& small_bars, int minutes, int opens) {
     QVector<BrokerCandle> bars;
-    for (const BrokerCandle& bar : small) {
+    for (const BrokerCandle& bar : small_bars) {
         const QDateTime time = QDateTime::fromMSecsSinceEpoch(bar.timestamp, ist_zone());
         const int64_t start = minute_bar_start(time, minutes, opens).toMSecsSinceEpoch();
         if (bars.isEmpty() || bars.last().timestamp != start) {

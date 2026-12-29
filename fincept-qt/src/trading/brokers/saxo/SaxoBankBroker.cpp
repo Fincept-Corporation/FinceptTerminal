@@ -357,7 +357,7 @@ ApiResponse<SaxoInstrument> saxo_pick(const SaxoAsk& ask, const QJsonArray& rows
         QString exchange;
         bool primary = false;
     };
-    QVector<Match> exact, near, elsewhere;
+    QVector<Match> exact, near_matches, elsewhere;
     const QString place = saxo_place(ask.exchange.section('_', 0, 0));
     const QString currency = ask.exchange.section('_', 1);
     // A ticker without an exchange means the US listing, as everywhere in the app.
@@ -383,20 +383,20 @@ ApiResponse<SaxoInstrument> saxo_pick(const SaxoAsk& ask, const QJsonArray& rows
             exact.append(match);
         else if ((market && venue && venue->calendar == market->calendar) ||
                  (!place.isEmpty() && !symbol.contains(':'))) // on no exchange at all
-            near.append(match);
+            near_matches.append(match);
         else
             elsewhere.append(match);
     }
     QStringList where;
-    for (const Match& match : exact + near + elsewhere)
+    for (const Match& match : exact + near_matches + elsewhere)
         where.append(match.exchange);
     where.removeDuplicates();
     const QString list = where.join(QStringLiteral(", "));
     if (where.isEmpty())
         return {false, std::nullopt, saxo_tr("Saxo does not have %1.").arg(ask.ticker)};
-    if (!place.isEmpty() && exact.isEmpty() && near.isEmpty())
+    if (!place.isEmpty() && exact.isEmpty() && near_matches.isEmpty())
         return {false, std::nullopt, saxo_tr("Saxo has %1 on %2, not on %3.").arg(ask.ticker, list, ask.exchange)};
-    QVector<Match> found = !exact.isEmpty() ? exact : !near.isEmpty() ? near : elsewhere;
+    QVector<Match> found = !exact.isEmpty() ? exact : !near_matches.isEmpty() ? near_matches : elsewhere;
     if (found.size() > 1 && std::count_if(found.cbegin(), found.cend(), [](const Match& m) { return m.primary; }) == 1)
         found.removeIf([](const Match& m) { return !m.primary; });
     if (found.size() > 1)

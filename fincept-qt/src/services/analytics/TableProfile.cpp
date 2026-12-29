@@ -147,13 +147,13 @@ QString tpr_shown(const QVariant& cell) {
 class TprDoubts {
   public:
     TprDoubts(TprWork* work, int column) : work_(work), column_(column) { work->told.assign(work->rows.size(), 0); }
-    bool add(int i, CellDoubt why, double far = kNoStat) {
+    bool add(int i, CellDoubt why, double how_far = kNoStat) {
         char& told = work_->told[static_cast<std::size_t>(i)];
         if (told)
             return false;
         told = 1;
         ++found_;
-        list_.push_back({i, why, far});
+        list_.push_back({i, why, how_far});
         return true;
     }
     int found() const { return found_; }
@@ -162,7 +162,7 @@ class TprDoubts {
         std::stable_sort(list_.begin(), list_.end(), [](const Entry& a, const Entry& b) {
             if (a.why != b.why)
                 return a.why < b.why;
-            return std::isfinite(a.far) && std::isfinite(b.far) && std::abs(a.far) > std::abs(b.far);
+            return std::isfinite(a.how_far) && std::isfinite(b.how_far) && std::abs(a.how_far) > std::abs(b.how_far);
         });
         const std::size_t most = std::min<std::size_t>(list_.size(), kMostDoubts);
         for (std::size_t k = 0; k < most; ++k) {
@@ -170,7 +170,7 @@ class TprDoubts {
             d.row = work_->rows[static_cast<std::size_t>(list_[k].i)];
             d.column = column_;
             d.why = list_[k].why;
-            d.far = list_[k].far;
+            d.how_far = list_[k].how_far;
             d.shown = tpr_shown(work_->at(list_[k].i, column_));
             out->append(d);
         }
@@ -180,7 +180,7 @@ class TprDoubts {
     struct Entry {
         int i = 0;
         CellDoubt why = CellDoubt::NotTheKind;
-        double far = kNoStat;
+        double how_far = kNoStat;
     };
     TprWork* work_;
     int column_;
@@ -370,13 +370,13 @@ void tpr_spikes(ColumnProfile* c, TprWork* w, TprDoubts* doubts, bool logs, doub
     // Only where neighbours are alike: among values in no order everything is a jump.
     if (!(usual > 0) || !(usual * kTprMadToSd < 0.2 * spread))
         return;
-    const double far = kTprSpike * usual;
+    const double how_far = kTprSpike * usual;
     for (int i = 1; i + 1 < w->n(); ++i) {
         if (!w->neighbours(i) || !w->neighbours(i + 1))
             continue;
         const double there = place(i) - place(i - 1);
         const double back = place(i + 1) - place(i);
-        if (std::min(std::abs(there), std::abs(back)) > far && std::abs(there + back) < 0.3 * std::abs(there))
+        if (std::min(std::abs(there), std::abs(back)) > how_far && std::abs(there + back) < 0.3 * std::abs(there))
             c->spikes += doubts->add(i, CellDoubt::Spike, there / usual) ? 1 : 0;
     }
 }
@@ -434,9 +434,9 @@ void tpr_outliers(ColumnProfile* c, TprWork* w, TprDoubts* doubts) {
                 const double v = w->x[static_cast<std::size_t>(i)];
                 if (!std::isfinite(v) || (c->by_ratio && v <= 0))
                     continue;
-                const double far = ((c->by_ratio ? std::log(v) : v) - centre) / c->mad;
-                if (std::abs(far) > c->limit)
-                    doubts->add(i, CellDoubt::Outlier, far);
+                const double how_far = ((c->by_ratio ? std::log(v) : v) - centre) / c->mad;
+                if (std::abs(how_far) > c->limit)
+                    doubts->add(i, CellDoubt::Outlier, how_far);
             }
             // The same extreme value again and again is no measurement.
             for (const double end : {s.front(), s.back()}) {
@@ -639,9 +639,9 @@ void tpr_dates(ColumnProfile* c, TprWork* w, TprDoubts* doubts) {
         c->fence_low = centre - c->limit * c->mad;
         c->fence_high = centre + c->limit * c->mad;
         for (int i = 0; i < w->n(); ++i) {
-            const double far = (w->x[static_cast<std::size_t>(i)] - centre) / c->mad;
-            if (std::abs(far) > c->limit)
-                c->outliers += doubts->add(i, CellDoubt::Outlier, far) ? 1 : 0;
+            const double how_far = (w->x[static_cast<std::size_t>(i)] - centre) / c->mad;
+            if (std::abs(how_far) > c->limit)
+                c->outliers += doubts->add(i, CellDoubt::Outlier, how_far) ? 1 : 0;
         }
         if (c->outliers > 0) {
             from = *std::lower_bound(s.begin(), s.end(), c->fence_low);

@@ -306,12 +306,13 @@ ArbitrageCheck butterfly_check(const SviParams& p, double k_lo, double k_hi, int
     return out;
 }
 
-ArbitrageCheck calendar_check(const SviParams& near, const SviParams& far, double k_lo, double k_hi, int n) {
+ArbitrageCheck calendar_check(const SviParams& near_expiry, const SviParams& far_expiry, double k_lo, double k_hi,
+                              int n) {
     ArbitrageCheck out;
     n = std::max(n, 2);
     for (int i = 0; i < n; ++i) {
         const double k = k_lo + (k_hi - k_lo) * i / (n - 1);
-        const double diff = svi_w(far, k) - svi_w(near, k);
+        const double diff = svi_w(far_expiry, k) - svi_w(near_expiry, k);
         if (diff < -1e-9) {
             ++out.violations;
             if (diff < out.worst) {

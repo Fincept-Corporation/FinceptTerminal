@@ -356,7 +356,7 @@ void TableProfileView::render_columns() {
 
 QString TableProfileView::reason(const sa::DoubtfulCell& d) const {
     const Column& c = profile_.columns.at(d.column);
-    const QString far = fmt::number(std::abs(d.far), 0);
+    const QString how_far = fmt::number(std::abs(d.how_far), 0);
     switch (d.why) {
         case sa::CellDoubt::NotTheKind:
             return c.kind == Kind::Number ? tr("not a number")
@@ -371,10 +371,10 @@ QString TableProfileView::reason(const sa::DoubtfulCell& d) const {
             return tr("another unit than the column");
         case sa::CellDoubt::Outlier:
             return c.kind == Kind::Date ? tr("far from the other dates")
-                   : d.far > 0          ? tr("%1 usual distances above the median").arg(far)
-                                        : tr("%1 usual distances below the median").arg(far);
+                   : d.how_far > 0      ? tr("%1 usual distances above the median").arg(how_far)
+                                        : tr("%1 usual distances below the median").arg(how_far);
         case sa::CellDoubt::Spike:
-            return tr("jumps %1 usual steps and back").arg(far);
+            return tr("jumps %1 usual steps and back").arg(how_far);
         case sa::CellDoubt::LoneZero:
             return tr("0, nothing else is near it");
         case sa::CellDoubt::LoneNegative:

@@ -687,9 +687,9 @@ void DerivPricerPage::display_results(const QJsonObject& result, const QJsonObje
 
     ui::KpiStrip* strip = nullptr;
     bool compact = false;
-    auto begin_strip = [&](bool small) {
+    auto begin_strip = [&](bool is_small) {
         strip = new ui::KpiStrip(body);
-        compact = small;
+        compact = is_small;
         vl->addWidget(strip);
     };
     auto tile = [&](const QString& label, const QString& value, const QString& sub = QString()) {

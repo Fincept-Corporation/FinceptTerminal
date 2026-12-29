@@ -110,7 +110,7 @@ bool lta_is_workbench_only(lta_h::TerminalState st) {
 QString lta_page_style() {
     using namespace ui::colors;
     const QString body = ui::fonts::px(-2);
-    const QString small = ui::fonts::px(-3);
+    const QString small_px = ui::fonts::px(-3);
     const QString tiny = ui::fonts::px(-4);
     return QStringLiteral(
                "QWidget#ltaPage{background:%1;}"
@@ -139,7 +139,7 @@ QString lta_page_style() {
                "QPushButton#ltaQuietBtn:hover{color:%2;border-color:%4;}")
         .arg(BG_BASE(), TEXT_PRIMARY(), AMBER(), TEXT_SECONDARY(), TEXT_TERTIARY(), SUCCESS(), WARNING(), DANGER(),
              BG_SURFACE())
-        .arg(BORDER_DIM(), body, small, tiny);
+        .arg(BORDER_DIM(), body, small_px, tiny);
 }
 
 QLabel* lta_label(const QString& text, const char* object_name, QWidget* parent, bool wrap = false) {

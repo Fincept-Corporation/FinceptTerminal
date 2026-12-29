@@ -290,19 +290,19 @@ void SankeyChart::paint_overlay(QPainter& p, const QRectF& r) {
         return;
     ensure_layout(r);
     p.fillRect(r, chartkit::with_alpha(QColor(colors::BG_SURFACE()), 0.62));
-    QVector<bool> near(nodes_.size(), false);
+    QVector<bool> linked(nodes_.size(), false);
     p.setPen(Qt::NoPen);
     for (int i = 0; i < links_.size(); ++i) {
         const SankeyLink& l = links_.at(i);
         if (i != hover_link_ && l.from != hover_node_ && l.to != hover_node_)
             continue;
-        near[l.from] = near[l.to] = true;
+        linked[l.from] = linked[l.to] = true;
         p.fillPath(bands_.at(i).path, chartkit::with_alpha(node_color(l.to), 0.55));
     }
     if (hover_node_ >= 0)
-        near[hover_node_] = true;
+        linked[hover_node_] = true;
     for (int n = 0; n < nodes_.size(); ++n) {
-        if (near.at(n) && !boxes_.at(n).isEmpty()) {
+        if (linked.at(n) && !boxes_.at(n).isEmpty()) {
             draw_node(p, n);
             draw_text(p, n);
         }

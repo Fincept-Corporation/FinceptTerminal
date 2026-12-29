@@ -249,12 +249,13 @@ void EquityFinancialsTab::load_other(const QString& text) {
                 self->view_->set_compare_status(tr("The company could not be looked up: %1").arg(error.left(200)),
                                                 true);
             } else if (!found.found) {
-                QStringList near;
+                QStringList similar;
                 for (const auto& c : found.candidates)
-                    near << c.symbol;
-                self->view_->set_compare_status(near.isEmpty() ? tr("No company matches \"%1\".").arg(found.query)
-                                                               : tr("No company matches \"%1\". Did you mean %2?")
-                                                                     .arg(found.query, near.join(QStringLiteral(", "))),
+                    similar << c.symbol;
+                self->view_->set_compare_status(similar.isEmpty()
+                                                    ? tr("No company matches \"%1\".").arg(found.query)
+                                                    : tr("No company matches \"%1\". Did you mean %2?")
+                                                          .arg(found.query, similar.join(QStringLiteral(", "))),
                                                 true);
             } else if (found.resolved_symbol == self->current_symbol_) {
                 self->view_->set_compare_status(tr("That is the company itself: name another one."), true);

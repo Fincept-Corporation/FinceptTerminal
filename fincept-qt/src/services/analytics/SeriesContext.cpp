@@ -445,8 +445,8 @@ QVector<TurningPoint> turning_points(const QVector<QPointF>& clean, double min_m
         }
     }
     if (pending && way != 0) {
-        const QPointF& far = way > 0 ? high : low;
-        *pending = {far.x(), far.y(), way > 0};
+        const QPointF& extreme = way > 0 ? high : low;
+        *pending = {extreme.x(), extreme.y(), way > 0};
     }
     return out;
 }

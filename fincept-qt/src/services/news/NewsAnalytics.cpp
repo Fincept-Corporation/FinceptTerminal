@@ -104,10 +104,10 @@ QSet<QString> headline_tokens(const QString& headline) {
 double jaccard(const QSet<QString>& a, const QSet<QString>& b) {
     if (a.isEmpty() && b.isEmpty())
         return 0.0;
-    const QSet<QString>& small = a.size() <= b.size() ? a : b;
+    const QSet<QString>& smaller = a.size() <= b.size() ? a : b;
     const QSet<QString>& large = a.size() <= b.size() ? b : a;
     int inter = 0;
-    for (const auto& t : small)
+    for (const auto& t : smaller)
         if (large.contains(t))
             ++inter;
     const int uni = static_cast<int>(a.size() + b.size()) - inter;

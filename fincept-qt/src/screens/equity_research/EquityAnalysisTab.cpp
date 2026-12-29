@@ -103,9 +103,9 @@ class AnalysisPriceTargetGauge : public QWidget {
             p.drawRoundedRect(fill, 3, 3);
         }
 
-        const QFont small = ui::fonts::font(-1);
-        p.setFont(small);
-        const QFontMetrics fm(small);
+        const QFont small_font = ui::fonts::font(-1);
+        p.setFont(small_font);
+        const QFontMetrics fm(small_font);
         // Baseline of the labels under the track, clear of it at any font size.
         const double y_below = y_track + std::max(20, 8 + fm.ascent());
 
