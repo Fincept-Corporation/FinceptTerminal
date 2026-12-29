@@ -203,6 +203,9 @@ class TstAccountDataStream : public QObject {
         names.with_list = names.loaded = true;
         names.rows = {row("NSE", "RELIANCE", "RELIANCE-EQ", "nse_cm"), row("BSE", "RELIANCE", "RELIANCE", "bse_cm"),
                       row("NSE", "TCS", "TCS-EQ", "nse_cm"),
+                      // No trading hours are known for this exchange, so it never closes: what is asked
+                      // again every few seconds must not depend on the time of day the test runs.
+                      row("NONSTOP", "COIN", "COIN", "nonstop"),
                       row("NFO", "NIFTY28MAR2422000CE", "NIFTY24MAR22000CE", "nse_fo")};
         g_with_feed = false;
         g_feed = nullptr;
@@ -352,16 +355,16 @@ class TstAccountDataStream : public QObject {
     }
 
     void a_hidden_screen_is_not_polled_an_algo_is() {
-        broker_->put("NSE:TCS", 4000);
+        broker_->put("NONSTOP:COIN", 4000);
         broker_->put("NSE:RELIANCE", 2900);
         auto s = stream();
         s->pause();
         s->set_selected_symbol("RELIANCE", "NSE");
         s->subscribe_symbols(AccountDataStream::kScreenConsumer, {"RELIANCE", "NIFTY28MAR2422000CE"});
-        s->set_active_feed("algo:1", {"TCS"});
-        QTRY_COMPARE(broker_->all_asked(), QList<QStringList>{{"NSE:TCS"}});
+        s->set_active_feed("algo:1", {"COIN"});
+        QTRY_COMPARE(broker_->all_asked(), QList<QStringList>{{"NONSTOP:COIN"}});
         QTRY_COMPARE_WITH_TIMEOUT(broker_->all_asked().size(), 2, 10'000); // three seconds old: asked again
-        QCOMPARE(broker_->all_asked().last(), QStringList{"NSE:TCS"});
+        QCOMPARE(broker_->all_asked().last(), QStringList{"NONSTOP:COIN"});
         s->resume();
         QTRY_VERIFY(broker_->all_asked().last().contains("NSE:RELIANCE"));
     }
@@ -369,7 +372,7 @@ class TstAccountDataStream : public QObject {
     void refused_quotes_are_the_accounts_problem_until_they_come() {
         broker_->error = "no market-data plan";
         auto s = stream();
-        s->set_active_feed("algo:1", {"TCS"});
+        s->set_active_feed("algo:1", {"COIN"});
         QTRY_VERIFY(!broker_->all_asked().isEmpty());
         QVERIFY(AccountManager::instance().problem.isEmpty()); // once is not a problem
         QTRY_COMPARE_WITH_TIMEOUT(AccountManager::instance().problem, QString("no market-data plan"), 40'000);
