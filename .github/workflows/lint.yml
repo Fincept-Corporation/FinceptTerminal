@@ -390,12 +390,21 @@ jobs:
   # QtADS, ed25519) and the yt-dlp download happen here exactly as they do for
   # clang-tidy; FINCEPT_BUILD_TESTS=ON adds only Qt6::Test, which ships in Qt's
   # base module. Built with GCC 14, the compiler the suites were verified with.
-  unit-tests:
-    name: unit-tests
+  # The suites list their sources by hand, so 390 of them compile about 4,000 files: too much for one
+  # job. Each part builds and runs every fourth suite; `unit-tests` below is the one result of all.
+  unit-test-parts:
+    name: unit-tests part ${{ matrix.part }}
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.tests == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false # all errors of one push in one run
+      matrix:
+        part: [0, 1, 2, 3]
+    env:
+      PARTS: 4
+      CCACHE_MAXSIZE: 400M
     steps:
       - uses: actions/checkout@v4
 
@@ -404,7 +413,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y \
             gcc-14 g++-14 \
-            cmake ninja-build \
+            cmake ninja-build ccache \
             libgl1-mesa-dev libglu1-mesa-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb-cursor-dev libxcb-icccm4-dev libxcb-image0-dev \
@@ -413,6 +422,15 @@ jobs:
             libdbus-1-dev libfontconfig1-dev libfreetype6-dev libssl-dev
           echo "CC=gcc-14" >> "$GITHUB_ENV"
           echo "CXX=g++-14" >> "$GITHUB_ENV"
+          mkdir -p ~/.ccache # CMakeLists.txt finds ccache and writes its settings there
+
+      # Suites share many sources, and most files are the same as in the run before.
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: unit-tests-ccache-${{ matrix.part }}-${{ github.sha }}
+          restore-keys: unit-tests-ccache-${{ matrix.part }}-
 
       - name: Install Qt ${{ env.QT_VERSION }}
         uses: jurplel/install-qt-action@v4
@@ -440,13 +458,57 @@ jobs:
             -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" \
             -DFINCEPT_BUILD_TESTS=ON
 
-      - name: Build the test suites only (fincept_unit_tests)
-        run: cmake --build build-tests --target fincept_unit_tests --parallel "$(nproc)" -- -k 0
+      - name: Choose the suites of this part
+        id: choose
+        run: |
+          set -euo pipefail
+          # A suite's target has the name of its test (fincept_add_test).
+          ctest --test-dir build-tests -N | sed -nE 's/^ *Test +#[0-9]+: +([A-Za-z0-9_]+) *$/\1/p' \
+            | awk -v n="${PARTS}" -v p="${{ matrix.part }}" 'NR % n == p' > suites.txt
+          echo "$(wc -l < suites.txt) suites"
+          [ -s suites.txt ] || { echo "::error::no test suites were found"; exit 1; }
 
-      - name: Run tests (ctest)
+      - name: Build them
+        run: |
+          set -o pipefail
+          mapfile -t SUITES < suites.txt
+          cmake --build build-tests --parallel "$(nproc)" --target "${SUITES[@]}" -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the test build
+        if: failure()
+        run: python3 .github/scripts/ci_errors.py build.log "the test build"
+
+      # Also after a build error: the suites that were built show what else is wrong.
+      - name: Run them (ctest)
+        if: ${{ !cancelled() && steps.choose.outcome == 'success' }}
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build-tests --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --test-dir build-tests --output-on-failure -R "^($(paste -sd'|' suites.txt))\$" 2>&1 | tee ctest.log
+
+      - name: All errors of the tests
+        if: ${{ failure() && hashFiles('ctest.log') != '' }}
+        run: python3 .github/scripts/ci_errors.py ctest.log "the tests"
+
+      - name: Save the compiler cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: unit-tests-ccache-${{ matrix.part }}-${{ github.sha }}
+
+  unit-tests:
+    name: unit-tests
+    needs: [changes, unit-test-parts]
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.tests == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        run: |
+          echo "unit-test-parts: ${{ needs.unit-test-parts.result }}"
+          [ "${{ needs.unit-test-parts.result }}" = "success" ]
 
   # ── packaging-metadata ───────────────────────────────────────────────────────
   # Seconds-long gate on pull requests: CMakeLists.txt version vs the packaging

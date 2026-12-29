@@ -18,6 +18,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSqlQuery>
+#include <QStringList>
 #include <QThread>
 #include <QUuid>
 
@@ -81,6 +82,14 @@ AlgoStrategy aps_strategy(const QString& side) {
     return s;
 }
 
+int aps_logged(const QString& deployment_id, const QString& text) {
+    QSqlQuery q(fincept::Database::instance().connection());
+    q.prepare(QStringLiteral("SELECT COUNT(*) FROM algo_events WHERE deployment_id = ? AND message LIKE ?"));
+    q.addBindValue(deployment_id);
+    q.addBindValue(QLatin1Char('%') + text + QLatin1Char('%'));
+    return q.exec() && q.next() ? q.value(0).toInt() : 0;
+}
+
 // A symbol no provider knows, on a market that never closes.
 struct ApsMarket {
     QString symbol;
@@ -103,9 +112,29 @@ struct ApsMarket {
     }
     // Two bars, which is what the rules need to be looked at: they decide on the second price.
     // For all deployments of the symbol at once: older prices than the last one are ignored.
-    void open_market(double price) const {
+    // Back when each of them has decided, however long a busy machine takes for it.
+    void open_market(double price, const QStringList& deployments) const {
+        const auto all = [&deployments](const std::function<bool(const QString&)>& does) {
+            return std::all_of(deployments.cbegin(), deployments.cend(), does);
+        };
         quote(price, 330);
+        aps_wait(5000, [&all]() {
+            const auto snaps = AlgoEngine::instance().live_snapshots();
+            return all([&snaps](const QString& id) { return snaps.value(id).last_update_ms > 0; });
+        });
         quote(price);
+        aps_wait(10000, [&all]() {
+            return all([](const QString& id) { return aps_logged(id, QStringLiteral("entry_signal:")) > 0; });
+        });
+    }
+    // The price keeps coming, as on a market, until the engine has acted on it.
+    bool quote_until(double price, const std::function<bool()>& done) const {
+        QElapsedTimer t;
+        t.start();
+        do {
+            quote(price);
+        } while (!done() && t.elapsed() < 15000);
+        return done();
     }
 };
 
@@ -155,14 +184,6 @@ ApsTrade aps_trade(const QString& deployment_id, const char* reason) {
     return t;
 }
 
-int aps_logged(const QString& deployment_id, const QString& text) {
-    QSqlQuery q(fincept::Database::instance().connection());
-    q.prepare(QStringLiteral("SELECT COUNT(*) FROM algo_events WHERE deployment_id = ? AND message LIKE ?"));
-    q.addBindValue(deployment_id);
-    q.addBindValue(QLatin1Char('%') + text + QLatin1Char('%'));
-    return q.exec() && q.next() ? q.value(0).toInt() : 0;
-}
-
 // The rule to enter still holds when the position is closed by STOP, and the stop itself comes from
 // another thread a moment later.
 void aps_check_no_reentry(const QString& deployment_id) {
@@ -183,6 +204,12 @@ QString aps_portfolio(double cash, double fee_rate) {
     if (const auto left = pt::pt_find_portfolio(name, tag))
         pt::pt_delete_portfolio(left->id);
     return pt::pt_create_portfolio(name, cash, QStringLiteral("USD"), 1.0, QStringLiteral("cross"), fee_rate, tag).id;
+}
+
+// The trade is written a moment after the position has changed.
+ApsTrade aps_trade_written(const QString& deployment_id, const char* reason) {
+    aps_wait(5000, [&]() { return aps_trade(deployment_id, reason).found; });
+    return aps_trade(deployment_id, reason);
 }
 
 // Started, and past the price history, which does not exist for the symbol.
@@ -236,12 +263,12 @@ void aps_books_in_the_account() {
     d.risk_limits = QJsonObject{{OrderSizing::json_key(), size.to_json()}};
     aps_check(aps_start(d, aps_strategy(QStringLiteral("BUY"))), "the deployment starts without a broker");
     aps_check(aps_saved(d.id), "and is saved, so the Dashboard shows it and a restart goes on with it");
-    market.open_market(200);
+    market.open_market(200, {d.id});
     aps_check(aps_position(d.id) == 0, "it does not fill on the price it decided on");
-    market.quote(250);
+    market.quote_until(250, [&d]() { return aps_position(d.id) != 0; });
     aps_check(aps_near(aps_position(d.id), 20), "5000 of 10000 buys 20 at the next price, 250");
     aps_check(aps_near(aps_held(account), 20), "the account holds the same 20");
-    const auto entry = aps_trade(d.id, "entry_signal");
+    const auto entry = aps_trade_written(d.id, "entry_signal");
     aps_check(entry.found && aps_near(entry.fees, 5.0), "the fee is the account's: 0.1 % of 5000");
     aps_check(aps_near(pt::pt_get_portfolio(account).balance, 100000 - 5000 - 5, 0.01),
               "the account's cash paid for it");
@@ -251,7 +278,7 @@ void aps_books_in_the_account() {
                            std::nullopt, true, QStringLiteral("CRYPTO"), QStringLiteral("CNC"));
     pt::pt_fill_order(by_hand.id, 260.0);
     aps_check(aps_wait(12000, [&d]() { return aps_position(d.id) == 0; }), "sold by hand, the deployment is flat too");
-    const auto close = aps_trade(d.id, "closed_in_account");
+    const auto close = aps_trade_written(d.id, "closed_in_account");
     aps_check(close.found && aps_near(close.price, 260) && aps_near(close.pnl, 200 - 5 - 5.2, 0.01),
               "with the price, the fees and the P&L of that sale");
     aps_remove(d);
@@ -264,9 +291,8 @@ void aps_no_money() {
     const ApsMarket market(QStringLiteral("FNCPTSELFTESTB-USD"));
     const auto d = aps_deployment(market, account, QStringLiteral("BUY"));
     aps_start(d, aps_strategy(QStringLiteral("BUY")));
-    market.open_market(200);
-    market.quote(200);
-    market.quote(200);
+    market.open_market(200, {d.id});
+    market.quote_until(200, [&d]() { return aps_logged(d.id, QStringLiteral("refused by the paper account")) > 0; });
     aps_check(aps_position(d.id) == 0 && aps_held(account) == 0, "10 x 200 with 500 in cash: nothing is bought");
     aps_check(aps_logged(d.id, QStringLiteral("refused by the paper account")), "and the log says who refused it");
     aps_check(aps_near(pt::pt_get_portfolio(account).balance, 500), "no cash stays locked");
@@ -282,8 +308,8 @@ void aps_two_sides() {
     const auto sells = aps_deployment(market, account, QStringLiteral("SELL"));
     aps_start(buys, aps_strategy(QStringLiteral("BUY")));
     aps_start(sells, aps_strategy(QStringLiteral("SELL")));
-    market.open_market(200);
-    market.quote(200);
+    market.open_market(200, {buys.id, sells.id});
+    market.quote_until(200, [&]() { return aps_position(buys.id) != 0 && aps_position(sells.id) != 0; });
     aps_check(aps_near(aps_position(buys.id), 10), "the first one is long 10");
     aps_check(aps_near(aps_position(sells.id), -10), "the second one is short 10");
     aps_check(aps_near(aps_held(account), 0), "the account nets them to nothing");
@@ -292,9 +318,9 @@ void aps_two_sides() {
               "neither takes the other for a sale by hand");
     AlgoEngine::instance().flatten_and_stop(buys.id);
     aps_pump(200);
-    market.quote(210);
-    aps_check(aps_wait(8000, [&buys]() { return !AlgoEngine::instance().is_running(buys.id); }), "the first one stops");
-    const auto exit = aps_trade(buys.id, "flatten_on_stop");
+    aps_check(market.quote_until(210, [&buys]() { return !AlgoEngine::instance().is_running(buys.id); }),
+              "the first one stops");
+    const auto exit = aps_trade_written(buys.id, "flatten_on_stop");
     aps_check(exit.found && aps_near(exit.pnl, 100), "after it sold its 10 at 210");
     aps_check_no_reentry(buys.id);
     aps_check(aps_near(aps_held(account), -10), "which leaves the account short 10, the second one's position");
@@ -309,16 +335,15 @@ void aps_stop_while_paused() {
     const ApsMarket market(QStringLiteral("FNCPTSELFTESTD-USD"));
     const auto d = aps_deployment(market, QString(), QStringLiteral("BUY")); // a book of its own
     aps_start(d, aps_strategy(QStringLiteral("BUY")));
-    market.open_market(200);
-    market.quote(200);
+    market.open_market(200, {d.id});
+    market.quote_until(200, [&d]() { return aps_position(d.id) != 0; });
     aps_check(aps_near(aps_position(d.id), 10), "without a paper account it keeps a book of its own");
     AlgoEngine::instance().pause_deployment(d.id);
     aps_pump(200);
     AlgoEngine::instance().flatten_and_stop(d.id);
     aps_pump(200);
-    market.quote(190);
-    aps_check(aps_wait(8000, [&d]() { return !AlgoEngine::instance().is_running(d.id); }), "it stops");
-    const auto exit = aps_trade(d.id, "flatten_on_stop");
+    aps_check(market.quote_until(190, [&d]() { return !AlgoEngine::instance().is_running(d.id); }), "it stops");
+    const auto exit = aps_trade_written(d.id, "flatten_on_stop");
     aps_check(exit.found && aps_near(exit.price, 190), "after it sold at the next price");
     aps_check_no_reentry(d.id);
     aps_remove(d);

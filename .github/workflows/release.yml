@@ -164,7 +164,16 @@ jobs:
       - name: Build
         shell: bash
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | tee build.log
+
+      # Every compile and link error, as annotations on the run's page (ci_errors.py).
+      - name: All errors of the Windows build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python ../.github/scripts/ci_errors.py build.log "the Windows build"
 
       # ── Verify ───────────────────────────────────────────────────────────
       - name: Verify binary
@@ -505,7 +514,15 @@ jobs:
         shell: bash
         working-directory: fincept-qt
         timeout-minutes: 25
-        run: bash ../.github/scripts/ci_app_checks.sh selftests "build/Release/${{ env.APP_NAME }}.exe" ci
+        run: |
+          set -o pipefail
+          bash ../.github/scripts/ci_app_checks.sh selftests "build/Release/${{ env.APP_NAME }}.exe" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the Windows self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
+        working-directory: fincept-qt
+        run: python ../.github/scripts/ci_errors.py selftests.log "the Windows self-tests"
 
       # ── Authenticode sign the application binary ──────────────────────────
       # Runs BEFORE cpack so the signed exe is what lands in the installer
@@ -878,7 +895,15 @@ jobs:
 
       - name: Build
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel $(nproc) -- -k 0
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel $(nproc) -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the Linux build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py build.log "the Linux build"
 
       - name: Verify binary
         working-directory: fincept-qt
@@ -898,7 +923,13 @@ jobs:
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="${QT_ROOT_DIR}/lib:${LD_LIBRARY_PATH:-}"
-          bash ../.github/scripts/ci_app_checks.sh selftests "build/${{ env.APP_NAME }}" ci
+          bash ../.github/scripts/ci_app_checks.sh selftests "build/${{ env.APP_NAME }}" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the Linux self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py selftests.log "the Linux self-tests"
 
       # ── Bundle Qt into build/AppDir/usr (linuxdeploy; no AppImage) ────────
       # No distribution ships Qt 6.8 and the binary uses Qt private API (no ABI
@@ -1699,7 +1730,15 @@ jobs:
 
       - name: Build
         working-directory: fincept-qt
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} -j $(sysctl -n hw.logicalcpu) -- -k 0
+        run: |
+          set -o pipefail
+          cmake --build build --config ${{ env.BUILD_TYPE }} -j $(sysctl -n hw.logicalcpu) -- -k 0 2>&1 | tee build.log
+
+      - name: All errors of the macOS build
+        if: failure()
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py build.log "the macOS build"
 
       # ── Verify ───────────────────────────────────────────────────────────
       - name: Verify binary
@@ -1731,7 +1770,13 @@ jobs:
           else
             BINARY="build/${{ env.APP_NAME }}"
           fi
-          bash ../.github/scripts/ci_app_checks.sh selftests "$BINARY" ci
+          bash ../.github/scripts/ci_app_checks.sh selftests "$BINARY" ci 2>&1 | tee selftests.log
+
+      - name: All errors of the macOS self-tests
+        if: failure() && hashFiles('fincept-qt/selftests.log') != ''
+        shell: bash
+        working-directory: fincept-qt
+        run: python3 ../.github/scripts/ci_errors.py selftests.log "the macOS self-tests"
 
       # A self-test that dies with a signal prints nothing useful ("Trace/BPT trap: 5"). When
       # the step above fails, show the crashed thread of every crash report macOS wrote, so the
@@ -3107,9 +3152,13 @@ jobs:
           set -euo pipefail
           flatpak-builder --force-clean --disable-rofiles-fuse \
             --state-dir=.flatpak-builder --repo=repo \
-            flatpak_app "flatpak-ci/${FLATPAK_APP_ID}.yml"
+            flatpak_app "flatpak-ci/${FLATPAK_APP_ID}.yml" 2>&1 | tee flatpak-build.log
           flatpak build-bundle repo "${{ steps.meta.outputs.bundle }}" "${FLATPAK_APP_ID}" \
             --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: All errors of the Flatpak build
+        if: failure()
+        run: python3 src/.github/scripts/ci_errors.py flatpak-build.log "the Flatpak build"
 
       # Blocking checks on what was exported (flatpak_app/ is the build dir
       # above): the runtime payload, the cleanup of the non-Flatpak
