@@ -44,8 +44,8 @@ Result<void> apply_v068(QSqlDatabase& db) {
         "  updated_at TEXT NOT NULL"
         ")",
         "CREATE INDEX IF NOT EXISTS idx_pt_gtt_portfolio_status ON pt_gtt_orders (portfolio_id, status)",
-        "CREATE INDEX IF NOT EXISTS idx_pt_gtt_symbol_active ON pt_gtt_orders (symbol, portfolio_id) "
-        "WHERE status = 'active'",
+        ("CREATE INDEX IF NOT EXISTS idx_pt_gtt_symbol_active ON pt_gtt_orders (symbol, portfolio_id) "
+         "WHERE status = 'active'"),
     };
 
     for (const char* stmt : kStatements) {

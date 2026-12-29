@@ -54,8 +54,8 @@ Result<void> apply_v067(QSqlDatabase& db) {
         "CREATE INDEX IF NOT EXISTS idx_order_latency_ts ON order_latency (timestamp_ms DESC)",
         "CREATE INDEX IF NOT EXISTS idx_order_latency_account_ts ON order_latency (account_id, timestamp_ms DESC)",
         "CREATE INDEX IF NOT EXISTS idx_order_latency_broker_ts ON order_latency (broker, timestamp_ms DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_order_latency_data_ts ON order_latency (timestamp_ms) "
-        "WHERE record_type = 'DATA'",
+        ("CREATE INDEX IF NOT EXISTS idx_order_latency_data_ts ON order_latency (timestamp_ms) "
+         "WHERE record_type = 'DATA'"),
     };
 
     for (const char* stmt : kStatements) {
