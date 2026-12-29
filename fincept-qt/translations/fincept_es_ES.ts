@@ -2510,29 +2510,6 @@ Los detalles técnicos están en el archivo de registro:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>ALCISTA</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>BAJISTA</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>NEUTRAL</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>VOLÁTIL</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>OTROS</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -81976,25 +81953,6 @@ P/G objetivo: %3</translation>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>ANCHO</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>DESPLAZAMIENTO</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>LOTES</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>USAR</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -88469,41 +88427,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>Parámetros del indicador</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>Período:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>Desv. Est.:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>Tipo:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>Estándar</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>Fibonacci</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -88684,13 +88607,6 @@ Las que aún se están enviando se quedan hasta que se entreguen o se abandonen.
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>%1 publicado en el grupo A · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>Introduzca un comando o busque...</translation>
     </message>
 </context>
 <context>
@@ -171906,13 +171822,6 @@ Cree una vigilancia en Trading algorítmico › Alertas; haga doble clic aquí p
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>La URL base debe empezar por http:// o https:// (se recibió «%1»)</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -176359,29 +176268,6 @@ Instale Qt WebEngine para activar KLineChart.</translation>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (abierta ahora)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>Volumen en espera</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>Precio</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>Esperando comprar</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>Esperando vender</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>Precio medio</translation>
     </message>
 </context>
 <context>

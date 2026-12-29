@@ -734,9 +734,10 @@ ApiResponse<QVector<BrokerQuote>> KotakBroker::get_quotes(const BrokerCredential
     const auto given = quotes_of(creds, keys);
     if (!given.success || !given.data)
         return {false, std::nullopt, given.error};
+    const auto& quote_of = *given.data;
     QVector<BrokerQuote> quotes;
     for (const QuoteTarget& target : targets) {
-        const BrokerQuote quote = kotak_quote(given.data->value(kotak_key(target.listing)));
+        const BrokerQuote quote = kotak_quote(quote_of.value(kotak_key(target.listing)));
         if (quote.ltp > 0)
             quotes.append(target.named(quote));
     }

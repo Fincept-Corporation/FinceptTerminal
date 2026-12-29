@@ -2341,29 +2341,6 @@ Butiran teknikal ada dalam fail log:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>MENAIK</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>MENURUN</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>NEUTRAL</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>TIDAK STABIL</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>LAIN-LAIN</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -75231,25 +75208,6 @@ U/R Sasaran: %3</translation>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>LEBAR</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>ANJAKAN</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>LOT</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>GUNA</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -81354,41 +81312,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>Parameter Penunjuk</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>Tempoh:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>Sisihan Piawai:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>Jenis:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>Standard</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>Fibonacci</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -81567,13 +81490,6 @@ Yang masih sedang dihantar kekal sehingga ia dihantar atau dilepaskan.</translat
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>%1 diterbitkan ke kumpulan A · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>Masukkan arahan atau cari...</translation>
     </message>
 </context>
 <context>
@@ -164443,13 +164359,6 @@ Cipta pantauan dalam Dagangan Algo › Amaran — klik dua kali di sini untuk me
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>URL asas mesti bermula dengan http:// atau https:// (diterima "%1")</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -168876,29 +168785,6 @@ Pasang Qt WebEngine untuk mendayakan KLineChart.</translation>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (dibuka sekarang)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>Saiz menunggu</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>Harga</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>Menunggu untuk beli</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>Menunggu untuk jual</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>Harga tengah</translation>
     </message>
 </context>
 <context>

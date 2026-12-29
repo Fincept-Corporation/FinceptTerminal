@@ -626,9 +626,10 @@ ApiResponse<QVector<BrokerQuote>> FyersBroker::get_quotes(const BrokerCredential
     const auto prices = live_prices(creds, tickers);
     if (!prices.success || !prices.data)
         return {false, std::nullopt, prices.error};
+    const auto& price_of = *prices.data;
     QVector<BrokerQuote> quotes;
     for (const QuoteTarget& target : targets) {
-        const BrokerQuote quote = fyers_price_quote(prices.data->value(fyers_ticker(target.listing)));
+        const BrokerQuote quote = fyers_price_quote(price_of.value(fyers_ticker(target.listing)));
         if (quote.ltp > 0)
             quotes.append(target.named(quote));
     }
@@ -677,7 +678,7 @@ ApiResponse<QVector<OptionChainEntry>> FyersBroker::get_option_chain(const Broke
                              .arg(fyers_encoded(fyers_ticker(*listing)), QString::number(per_side));
     auto answer = ask(creds, "GET", path);
     // It takes an expiry only by the stamp it gives it itself. Without one, the answer is about the next.
-    if (const QDate day = norm::expiry_date(expiry); answer.success && day.isValid()) {
+    if (const QDate day = norm::expiry_date(expiry); answer.success && answer.data && day.isValid()) {
         const QJsonArray days = answer.data->value("data").toObject().value("expiryData").toArray();
         const auto wanted = std::find_if(days.begin(), days.end(), [&day](const QJsonValue& row) {
             return fyers_text(row.toObject(), "date") == day.toString(QStringLiteral("dd-MM-yyyy"));

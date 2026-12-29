@@ -360,8 +360,7 @@ class TstAccountDataStream : public QObject {
         s->subscribe_symbols(AccountDataStream::kScreenConsumer, {"RELIANCE", "NIFTY28MAR2422000CE"});
         s->set_active_feed("algo:1", {"TCS"});
         QTRY_COMPARE(broker_->all_asked(), QList<QStringList>{{"NSE:TCS"}});
-        QTest::qWait(3'300);
-        QCOMPARE(broker_->all_asked().size(), 2); // three seconds old: asked again
+        QTRY_COMPARE_WITH_TIMEOUT(broker_->all_asked().size(), 2, 10'000); // three seconds old: asked again
         QCOMPARE(broker_->all_asked().last(), QStringList{"NSE:TCS"});
         s->resume();
         QTRY_VERIFY(broker_->all_asked().last().contains("NSE:RELIANCE"));

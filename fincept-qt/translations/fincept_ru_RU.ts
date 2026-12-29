@@ -2351,29 +2351,6 @@ Technical details are in the log file:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>БЫЧИЙ</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>МЕДВЕЖИЙ</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>НЕЙТРАЛЬНЫЙ</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>ВОЛАТИЛЬНЫЙ</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>ДРУГИЕ</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -75525,25 +75502,6 @@ Target P/L: %3</source>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>ШИРИНА</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>СДВИГ</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>ЛОТЫ</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>ВЗЯТЬ</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -81662,41 +81620,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>Параметры индикатора</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>Период:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>Станд. откл.:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>Тип:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>Стандартный</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Камарилья</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Вуди</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>Фибоначчи</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -81879,13 +81802,6 @@ Those that are still being sent stay until they are delivered or given up.</sour
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>%1 опубликован в группу A · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>Введите команду или поиск...</translation>
     </message>
 </context>
 <context>
@@ -165071,13 +164987,6 @@ Create a watch in Algo Trading › Alerts — double-click here to open it.</sou
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>Базовый URL должен начинаться с http:// или https:// (получено «%1»)</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -169544,29 +169453,6 @@ Install Qt WebEngine to enable KLineChart.</source>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (открыт сейчас)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>Ожидающий объём</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>Цена</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>Ждут покупки</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>Ждут продажи</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>Средняя цена</translation>
     </message>
 </context>
 <context>

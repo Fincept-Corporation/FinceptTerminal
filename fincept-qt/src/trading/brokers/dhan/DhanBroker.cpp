@@ -698,9 +698,10 @@ ApiResponse<QVector<BrokerQuote>> DhanBroker::get_quotes(const BrokerCredentials
     const auto prices = live_prices(creds, listings);
     if (!prices.success || !prices.data)
         return {false, std::nullopt, prices.error};
+    const auto& price_of = *prices.data;
     QVector<BrokerQuote> quotes;
     for (const QuoteTarget& target : targets) {
-        const BrokerQuote quote = dhan_quote(prices.data->value(dhan_key(target.listing)));
+        const BrokerQuote quote = dhan_quote(price_of.value(dhan_key(target.listing)));
         if (quote.ltp > 0)
             quotes.append(target.named(quote));
     }

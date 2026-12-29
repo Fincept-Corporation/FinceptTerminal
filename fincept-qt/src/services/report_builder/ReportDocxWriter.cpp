@@ -839,7 +839,7 @@ void dx_stats(DxCtx& x, const ReportComponent& c) {
     const QStringList lines = c.config.value(QStringLiteral("data")).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     const QStringList tones = c.config.value(QStringLiteral("tones")).split(QLatin1Char(','));
     const auto widths = dx_start_table(x, {25, 25, 25, 25}, x.content, 0, x.divider(), 3, title);
-    for (int row = 0; row * 2 < lines.size(); ++row) {
+    for (int row = 0; 2LL * row < lines.size(); ++row) {
         dx_start_row(x, false);
         for (int k = 0; k < 2; ++k) {
             const int i = row * 2 + k;

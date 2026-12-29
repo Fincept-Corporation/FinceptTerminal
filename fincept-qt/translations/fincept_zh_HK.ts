@@ -2504,29 +2504,6 @@ Technical details are in the log file:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>看漲</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>看跌</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>中性</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>高波動</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>其他</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -81824,25 +81801,6 @@ Target P/L: %3</source>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>闊度</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>偏移</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>手數</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>使用</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -88309,41 +88267,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>指標參數</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>週期：</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>標準差：</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>類型：</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>標準</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>斐波那契</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -88522,13 +88445,6 @@ Those that are still being sent stay until they are delivered or given up.</sour
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>已將 %1 發佈到群組 A · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>輸入指令或搜尋...</translation>
     </message>
 </context>
 <context>
@@ -171586,13 +171502,6 @@ Create a watch in Algo Trading › Alerts — double-click here to open it.</sou
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>Base URL 必須以 http:// 或 https:// 開頭（現為「%1」）</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -176019,29 +175928,6 @@ Install Qt WebEngine to enable KLineChart.</source>
     <message>
         <source>%1 (open now)</source>
         <translation>%1（目前開啟）</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>掛單量</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>價格</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>等待買入</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>等待賣出</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>中間價</translation>
     </message>
 </context>
 <context>

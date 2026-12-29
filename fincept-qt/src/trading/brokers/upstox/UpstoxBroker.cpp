@@ -610,9 +610,10 @@ ApiResponse<QVector<BrokerQuote>> UpstoxBroker::get_quotes(const BrokerCredentia
     const auto prices = live_prices(creds, keys);
     if (!prices.success || !prices.data)
         return {false, std::nullopt, prices.error};
+    const auto& price_of = *prices.data;
     QVector<BrokerQuote> quotes;
     for (const QuoteTarget& target : targets) {
-        const BrokerQuote quote = upstox_quote(prices.data->value(target.listing.broker_token));
+        const BrokerQuote quote = upstox_quote(price_of.value(target.listing.broker_token));
         if (quote.ltp > 0)
             quotes.append(target.named(quote));
     }
@@ -664,7 +665,7 @@ ApiResponse<QVector<OptionChainEntry>> UpstoxBroker::get_option_chain(const Brok
     ApiResponse<QJsonArray> answer;
     for (const QString& when : days) {
         answer = rows(creds, path + when);
-        if (answer.success && !answer.data->isEmpty())
+        if (answer.success && answer.data && !answer.data->isEmpty())
             break;
     }
     if (!answer.success || !answer.data)

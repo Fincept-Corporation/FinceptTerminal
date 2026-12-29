@@ -649,9 +649,10 @@ ApiResponse<QVector<BrokerQuote>> ZerodhaBroker::get_quotes(const BrokerCredenti
     const auto given = quotes_of(creds, keys);
     if (!given.success || !given.data)
         return {false, std::nullopt, given.error};
+    const auto& quote_of = *given.data;
     QVector<BrokerQuote> quotes;
     for (const QuoteTarget& target : targets) {
-        const BrokerQuote quote = kite_quote(given.data->value(kite_key(target.listing)));
+        const BrokerQuote quote = kite_quote(quote_of.value(kite_key(target.listing)));
         if (quote.ltp > 0)
             quotes.append(target.named(quote));
     }

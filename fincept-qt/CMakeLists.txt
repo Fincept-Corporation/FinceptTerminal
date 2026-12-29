@@ -1020,7 +1020,6 @@ set(STORAGE_SOURCES
     src/storage/repositories/RssFeedRepository.cpp
     src/storage/repositories/FeedSubscriptionRepository.cpp
     src/storage/repositories/FeedItemRepository.cpp
-    src/storage/repositories/PortfolioHoldingsRepository.cpp
     src/storage/repositories/ChatRepository.cpp
     src/storage/repositories/DashboardLayoutRepository.cpp
     src/storage/repositories/LlmConfigRepository.cpp
@@ -1028,7 +1027,6 @@ set(STORAGE_SOURCES
     src/storage/repositories/DataSourceRepository.cpp
     src/storage/repositories/McpServerRepository.cpp
     src/storage/repositories/AgentConfigRepository.cpp
-    src/storage/repositories/ContextRecordingRepository.cpp
     src/storage/repositories/PortfolioRepository.cpp
     src/storage/repositories/WorkflowRepository.cpp
     src/storage/repositories/CustomIndexRepository.cpp
@@ -1523,9 +1521,6 @@ set(SERVICE_SOURCES
     src/services/options/CreditMath.cpp
     src/services/options/BookMath.cpp
     src/services/options/DerivBookStore.cpp
-    src/services/data_normalization/DataNormalizationService.cpp
-    src/services/data_normalization/DataMappingTestClient.cpp
-    src/core/services/Services.cpp
     # NewsService split; see NewsService.cpp header.
     src/services/news/NewsService.cpp
     src/services/news/NewsLanguage.cpp
@@ -1873,9 +1868,7 @@ set(UI_SOURCES
     src/ui/pushpins/PushpinBar.cpp
     src/ui/components/ComponentCard.cpp
     src/ui/components/ComponentBrowserDialog.cpp
-    src/ui/widgets/SearchBar.cpp
     src/ui/widgets/PaginationBar.cpp
-    src/ui/widgets/GeometricBackground.cpp
     src/ui/widgets/WorldMapWidget.cpp
     src/ui/widgets/map/GeoBaseMap.cpp
     src/ui/widgets/map/ImageryTiles.cpp
@@ -1917,7 +1910,6 @@ set(UI_SOURCES
     src/ui/charts/ChartOverlayManager.cpp
     src/ui/charts/TimeAxisNavigator.cpp
     src/ui/charts/IndicatorPicker.cpp
-    src/ui/charts/IndicatorParamDialog.cpp
     src/ui/charts/layers/EmaLayer.cpp
     src/ui/charts/layers/VwapLayer.cpp
     src/ui/charts/layers/BollingerLayer.cpp
@@ -1941,7 +1933,6 @@ set(UI_SOURCES
     src/ui/charts/RangeRows.cpp
     src/ui/charts/SankeyChart.cpp
     src/ui/charts/PriceProfileChart.cpp
-    src/ui/charts/LiquidityMap.cpp
     # Shared time-series chart kit.
     src/ui/charts/ChartAxisTicks.cpp
     src/ui/charts/ChartKit.cpp
@@ -2015,7 +2006,6 @@ set(UI_SOURCES
     src/ui/command/CommandPalette.cpp
     src/ui/notifications/NotificationService.cpp
     src/ui/notifications/DesktopNotifier.cpp
-    src/ui/error/ErrorPipeline.cpp
 
     src/ui/workspace/LayoutOpenDialog.cpp
     src/ui/workspace/LayoutPrompts.cpp
@@ -2461,7 +2451,6 @@ set(SCREEN_SOURCES
     src/screens/fno/ChainSubTab.cpp
     src/screens/fno/BuilderSubTab.cpp
     src/screens/fno/BuilderAnalyticsRibbon.cpp
-    src/screens/fno/TemplatePickerPanel.cpp
     src/screens/fno/LegEditorTable.cpp
     src/screens/fno/PayoffChartWidget.cpp
     src/screens/fno/PayoffStripWidget.cpp
@@ -2788,7 +2777,6 @@ set(SCREEN_SOURCES
     src/screens/portfolio/PortfolioSectorPanel.cpp
     src/screens/portfolio/PortfolioBlotter.cpp
     src/screens/portfolio/PortfolioTxnPanel.cpp
-    src/screens/portfolio/PortfolioSparkline.cpp
     src/screens/portfolio/PortfolioOrderPanel.cpp
     src/screens/portfolio/PortfolioDetailWrapper.cpp
     src/screens/portfolio/views/AnalyticsSectorsView.cpp
@@ -3253,7 +3241,6 @@ set_source_files_properties(
     src/screens/fno/ChainSubTab.cpp
     src/screens/fno/BuilderSubTab.cpp
     src/screens/fno/BuilderAnalyticsRibbon.cpp
-    src/screens/fno/TemplatePickerPanel.cpp
     src/screens/fno/LegEditorTable.cpp
     src/screens/fno/PayoffChartWidget.cpp
     src/screens/fno/PayoffStripWidget.cpp
@@ -3469,7 +3456,6 @@ set_source_files_properties(
     src/screens/portfolio/PortfolioScreen_Handlers.cpp
     src/screens/portfolio/PortfolioTxnPanel.cpp
     src/screens/portfolio/PortfolioSectorPanel.cpp
-    src/screens/portfolio/PortfolioSparkline.cpp
     src/screens/portfolio/PortfolioStatsRibbon.cpp
     src/screens/portfolio/PortfolioStatusBar.cpp
     src/screens/portfolio/views/AnalyticsSectorsView.cpp
@@ -3563,7 +3549,6 @@ set_source_files_properties(
     # Storage repositories — each defines kCols in namespace fincept
     src/storage/repositories/AgentConfigRepository.cpp
     src/storage/repositories/ChatRepository.cpp
-    src/storage/repositories/ContextRecordingRepository.cpp
     src/storage/repositories/DashboardLayoutRepository.cpp
     src/storage/repositories/DataSourceRepository.cpp
     src/storage/repositories/LlmConfigRepository.cpp
@@ -3574,7 +3559,6 @@ set_source_files_properties(
     src/storage/repositories/RssFeedRepository.cpp
     src/storage/repositories/NotesRepository.cpp
     src/storage/repositories/PaperTradingRepository.cpp
-    src/storage/repositories/PortfolioHoldingsRepository.cpp
     src/storage/repositories/PortfolioRepository.cpp
     src/storage/repositories/ReportRepository.cpp
     src/storage/repositories/SettingsRepository.cpp
@@ -4129,7 +4113,6 @@ set_source_files_properties(
     src/ui/charts/RangeRows.cpp
     src/ui/charts/SankeyChart.cpp
     src/ui/charts/PriceProfileChart.cpp
-    src/ui/charts/LiquidityMap.cpp
     src/ui/widgets/InsightList.cpp
     src/services/portfolio/PortfolioDecisions.cpp
     src/services/analytics/SeriesStats.cpp
@@ -4294,7 +4277,6 @@ set_source_files_properties(
 set_source_files_properties(
     src/storage/repositories/AgentConfigRepository.cpp
     src/storage/repositories/ChatRepository.cpp
-    src/storage/repositories/ContextRecordingRepository.cpp
     src/storage/repositories/DashboardLayoutRepository.cpp
     src/storage/repositories/DataSourceRepository.cpp
     src/storage/repositories/LlmConfigRepository.cpp
@@ -4305,7 +4287,6 @@ set_source_files_properties(
     src/storage/repositories/RssFeedRepository.cpp
     src/storage/repositories/NotesRepository.cpp
     src/storage/repositories/PaperTradingRepository.cpp
-    src/storage/repositories/PortfolioHoldingsRepository.cpp
     src/storage/repositories/PortfolioRepository.cpp
     src/storage/repositories/ReportRepository.cpp
     src/storage/repositories/SettingsRepository.cpp

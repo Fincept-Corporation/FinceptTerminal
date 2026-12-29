@@ -15,6 +15,9 @@ inline QString site_url() {
 inline QString url_with_ref(const QString& base, const QString&) {
     return base;
 }
+inline QString pitch_line() {
+    return {};
+}
 inline void open_url(const QString&) {}
 
 } // namespace fincept::ui::enterprise

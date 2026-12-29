@@ -2504,29 +2504,6 @@ Teknik ayrıntılar günlük dosyasında:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>YÜKSELİŞ</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>DÜŞÜŞ</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>NÖTR</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>VOLATİL</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>DİĞER</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -81825,25 +81802,6 @@ Hedef K/Z: %3</translation>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>GENİŞLİK</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>KAYDIRMA</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>LOT</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>KULLAN</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -88310,41 +88268,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>Gösterge Parametreleri</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>Periyot:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>Std Sapma:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>Tür:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>Standart</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>Fibonacci</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -88523,13 +88446,6 @@ Hâlâ gönderilmekte olanlar teslim edilene veya vazgeçilene kadar kalır.</tr
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>%1, A grubuna yayımlandı · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>Komut girin veya ara...</translation>
     </message>
 </context>
 <context>
@@ -171587,13 +171503,6 @@ Algo İşlem › Uyarılar'da bir izleme oluşturun — açmak için buraya çif
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>Temel URL http:// veya https:// ile başlamalı ("%1" girildi)</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -176020,29 +175929,6 @@ KLineChart'ı etkinleştirmek için Qt WebEngine kurun.</translation>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (şu an açık)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>Bekleyen miktar</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>Fiyat</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>Almayı bekleyen</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>Satmayı bekleyen</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>Orta fiyat</translation>
     </message>
 </context>
 <context>

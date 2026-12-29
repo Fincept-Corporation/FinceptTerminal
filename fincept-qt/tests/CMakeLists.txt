@@ -2209,6 +2209,7 @@ fincept_add_test(tst_notifications_ui
     tst_notifications_ui.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/notifications_ui/app/WindowFrame.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/stubs/notifications_ui/core/i18n/LanguageManager.h"
+    "${PROJECT_SOURCE_DIR}/src/core/i18n/MessageTexts.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/window/WindowRegistry.h"
     "${PROJECT_SOURCE_DIR}/src/core/window/WindowRegistry.cpp"
     "${PROJECT_SOURCE_DIR}/src/services/notifications/NotificationService.h"

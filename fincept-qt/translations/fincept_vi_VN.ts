@@ -2504,29 +2504,6 @@ Chi tiết kỹ thuật có trong tệp nhật ký:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>TĂNG GIÁ</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>GIẢM GIÁ</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>TRUNG LẬP</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>BIẾN ĐỘNG</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>KHÁC</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -81825,25 +81802,6 @@ P/L mục tiêu: %3</translation>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>ĐỘ RỘNG</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>DỊCH CHUYỂN</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>SỐ LÔ</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>DÙNG</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -88310,41 +88268,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>Tham số chỉ báo</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>Chu kỳ:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>Độ lệch chuẩn:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>Loại:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>Tiêu chuẩn</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>Fibonacci</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -88523,13 +88446,6 @@ Những cái đang gửi vẫn ở lại cho đến khi gửi được hoặc b�
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>Đã phát %1 tới nhóm A · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>Nhập lệnh hoặc tìm kiếm...</translation>
     </message>
 </context>
 <context>
@@ -171587,13 +171503,6 @@ Tạo giám sát trong Giao dịch thuật toán › Cảnh báo — nhấp đú
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>Base URL phải bắt đầu bằng http:// hoặc https:// (đang là "%1")</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -176020,29 +175929,6 @@ Cài Qt WebEngine để bật KLineChart.</translation>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (đang mở)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>Khối lượng chờ</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>Giá</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>Chờ mua</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>Chờ bán</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>Giá giữa</translation>
     </message>
 </context>
 <context>

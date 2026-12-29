@@ -408,7 +408,6 @@ These are the surfaces external contributors and AI assistants should treat as s
 | DataHub topic format | `datahub/DataHub.h` + `fincept-qt/docs/DATAHUB_TOPICS.md` | Topic strings are versioned by their contents (e.g. `:1d` vs `:1m`). |
 | `Producer` interface | `datahub/Producer.h` | New data sources implement this. |
 | `IBroker` (`BrokerInterface.h`) | `trading/BrokerInterface.h` | Target: deepen into `BrokerAdapter` base. |
-| `BrokerEnumMap<T>` (typed wire-value tables) | `trading/adapter/BrokerEnumMap.h` | Replaces per-broker `<broker>_order_type/side/product` switches with a data table. First adopted by Zerodha; other brokers migrate broker-by-broker. |
 | `Instrument` (canonical symbol vocabulary) | `trading/instruments/InstrumentTypes.h` | All cross-broker code uses this — never raw broker strings. `Instrument::canonical_topic_id()` builds DataHub keys. |
 | `InstrumentSource` + `SymbolResolver` | `trading/instruments/InstrumentSource.h`, `SymbolResolver.h` | New brokers register a source; `InstrumentService` dispatches through the resolver, never an if-chain. |
 | `IStatefulScreen` | `screens/common/IStatefulScreen.h` | Screens that need to persist UI state. |

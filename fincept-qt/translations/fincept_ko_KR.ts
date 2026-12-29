@@ -2341,29 +2341,6 @@ Technical details are in the log file:
     </message>
 </context>
 <context>
-    <name>TemplatePickerPanel</name>
-    <message>
-        <source>BULLISH</source>
-        <translation>강세</translation>
-    </message>
-    <message>
-        <source>BEARISH</source>
-        <translation>약세</translation>
-    </message>
-    <message>
-        <source>NEUTRAL</source>
-        <translation>중립</translation>
-    </message>
-    <message>
-        <source>VOLATILE</source>
-        <translation>변동성 확대</translation>
-    </message>
-    <message>
-        <source>OTHERS</source>
-        <translation>기타</translation>
-    </message>
-</context>
-<context>
     <name>TradeFlowChordWidget</name>
     <message>
         <source>Imports ($M)</source>
@@ -75231,25 +75208,6 @@ Target P/L: %3</source>
     </message>
 </context>
 <context>
-    <name>fincept::screens::fno::TemplatePickerPanel</name>
-    <message>
-        <source>WIDTH</source>
-        <translation>폭</translation>
-    </message>
-    <message>
-        <source>SHIFT</source>
-        <translation>이동</translation>
-    </message>
-    <message>
-        <source>LOTS</source>
-        <translation>랏</translation>
-    </message>
-    <message>
-        <source>USE</source>
-        <translation>사용</translation>
-    </message>
-</context>
-<context>
     <name>fincept::screens::fno::TemplateToolbar</name>
     <message>
         <source>TEMPLATE</source>
@@ -81354,41 +81312,6 @@ X-API-Key: xyz</translation>
     </message>
 </context>
 <context>
-    <name>fincept::ui::IndicatorParamDialog</name>
-    <message>
-        <source>Indicator Parameters</source>
-        <translation>지표 파라미터</translation>
-    </message>
-    <message>
-        <source>Period:</source>
-        <translation>기간:</translation>
-    </message>
-    <message>
-        <source>Std Dev:</source>
-        <translation>표준편차:</translation>
-    </message>
-    <message>
-        <source>Type:</source>
-        <translation>유형:</translation>
-    </message>
-    <message>
-        <source>Standard</source>
-        <translation>표준</translation>
-    </message>
-    <message>
-        <source>Camarilla</source>
-        <translation>Camarilla</translation>
-    </message>
-    <message>
-        <source>Woodie</source>
-        <translation>Woodie</translation>
-    </message>
-    <message>
-        <source>Fibonacci</source>
-        <translation>피보나치</translation>
-    </message>
-</context>
-<context>
     <name>fincept::ui::IndicatorPicker</name>
     <message>
         <source>+ Indicator</source>
@@ -81567,13 +81490,6 @@ Those that are still being sent stay until they are delivered or given up.</sour
     <message>
         <source>Published %1 to group A · %2</source>
         <translation>%1을(를) 그룹 A에 게시 · %2</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::SearchBar</name>
-    <message>
-        <source>Enter command or search...</source>
-        <translation>명령 입력 또는 검색...</translation>
     </message>
 </context>
 <context>
@@ -164443,13 +164359,6 @@ Create a watch in Algo Trading › Alerts — double-click here to open it.</sou
     </message>
 </context>
 <context>
-    <name>fincept::services::DataNormalizationService</name>
-    <message>
-        <source>Base URL must start with http:// or https:// (got "%1")</source>
-        <translation>기본 URL의 시작은 http:// 또는 https:// 이어야 합니다(입력값: "%1")</translation>
-    </message>
-</context>
-<context>
     <name>fincept::services::DeepgramSttProvider</name>
     <message>
         <source>Could not read the stored Deepgram API key: %1. Voice input was not started — try again in a moment.</source>
@@ -168876,29 +168785,6 @@ KLineChart를 사용하려면 Qt WebEngine을 설치하세요.</translation>
     <message>
         <source>%1 (open now)</source>
         <translation>%1 (현재 열림)</translation>
-    </message>
-</context>
-<context>
-    <name>fincept::ui::LiquidityMap</name>
-    <message>
-        <source>Size waiting</source>
-        <translation>대기 물량</translation>
-    </message>
-    <message>
-        <source>Price</source>
-        <translation>가격</translation>
-    </message>
-    <message>
-        <source>Waiting to buy</source>
-        <translation>매수 대기</translation>
-    </message>
-    <message>
-        <source>Waiting to sell</source>
-        <translation>매도 대기</translation>
-    </message>
-    <message>
-        <source>Middle price</source>
-        <translation>중간 가격</translation>
     </message>
 </context>
 <context>

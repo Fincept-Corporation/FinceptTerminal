@@ -678,7 +678,8 @@ ApiResponse<QJsonObject> GrowwBroker::live_data(const BrokerCredentials& creds, 
                     return answer;
                 continue; // the others may still have an answer
             }
-            for (auto value = answer.data->begin(); value != answer.data->end(); ++value)
+            const auto& part = *answer.data;
+            for (auto value = part.begin(); value != part.end(); ++value)
                 values.insert(value.key(), value.value());
         }
     }

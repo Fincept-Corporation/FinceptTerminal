@@ -16,6 +16,10 @@ updates.json.sig -text
 # "/usr/bin/env: 'bash\r': No such file or directory".
 *.sh text eol=lf
 
+# ── Recorded tool output stays as it was recorded ───────────────────────────
+# tst_harness_* compares these files byte for byte.
+fincept-qt/tests/data/harness/** -text
+
 # ── The Windows uninstaller wrapper must stay CRLF ──────────────────────────
 # cmd.exe mis-parses LF-only batch files (labels, parenthesised blocks).
 fincept-qt/packaging/uninstall/*.cmd text eol=crlf

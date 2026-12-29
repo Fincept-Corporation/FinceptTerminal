@@ -786,10 +786,11 @@ ApiResponse<QVector<BrokerQuote>> IIFLBroker::get_quotes(const BrokerCredentials
         return {false, std::nullopt, prices.error};
     // Open interest is a message of its own; a quote is one without it too.
     const Prices interest = prices_of(creds, contracts, kIiflOpenInterest).data.value_or(Prices());
+    const Prices& price_of = *prices.data;
 
     QVector<BrokerQuote> quotes;
     for (qsizetype i = 0; i < targets.size(); ++i) {
-        BrokerQuote quote = iifl_quote(prices.data->value(all.at(i)));
+        BrokerQuote quote = iifl_quote(price_of.value(all.at(i)));
         if (!(quote.ltp > 0))
             continue;
         quote.oi = qRound64(iifl_num(interest.value(all.at(i)), "OpenInterest"));
