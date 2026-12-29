@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "installer": the setup file users download, with the signed program inside. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="FinceptTerminal-${version}-windows-x64-setup.exe" product-name="Fincept Terminal"
+             product-version="${version}">
+      <authenticode-sign description="Fincept Terminal Setup" description-url="https://finceptterminal.ai" />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

@@ -178,6 +178,10 @@ Free for personal use, learning and academic research. AGPL-3.0 is **strong copy
 
 Fincept no longer sells a separate commercial or academic licence for this repository. Commercial, enterprise and university needs are served by **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)**.
 
+### Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org), for Windows releases after 4.5.4. See the [code signing policy](docs/CODE_SIGNING_POLICY.md).
+
 **Trademarks.** "Fincept", "Fincept Terminal" and the Fincept logo are trademarks of Fincept Corporation. Use in any forked, derivative, rebranded or commercial product requires prior written permission.
 
 Bloomberg and Bloomberg Terminal are trademarks of Bloomberg Finance L.P. Fincept is not affiliated with Bloomberg.

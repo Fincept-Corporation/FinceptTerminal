@@ -524,76 +524,95 @@ jobs:
         working-directory: fincept-qt
         run: python ../.github/scripts/ci_errors.py selftests.log "the Windows self-tests"
 
-      # ── Authenticode sign the application binary ──────────────────────────
-      # Runs BEFORE cpack so the signed exe is what lands in the installer
-      # payload. Without this, every Windows user hits a SmartScreen "unknown
-      # publisher" block on the primary platform — and for an app that stores
-      # broker credentials, an unsigned installer is also trivially
-      # substitutable by a phishing build.
+      # ── Sign the program: SignPath Foundation ─────────────────────────────
+      # Free code signing for open source (docs/CODE_SIGNING_POLICY.md). The certificate stays with
+      # SignPath: this job hands over a file as a workflow artifact, SignPath checks that this workflow
+      # built it from this repository, an approver of the project confirms, and the signed file comes back.
+      # Twice: the program before it is packed, then the installer (SignPath cannot open a Qt installer).
+      # Only our own files are signed; Qt, OpenSSL and yt-dlp stay as their projects publish them.
       #
-      # Credentials come from an Azure Key Vault code-signing certificate
-      # (AzureSignTool). Set these five repo secrets to enable signing:
-      #   AZ_KV_URL        vault URI, e.g. https://myvault.vault.azure.net
-      #   AZ_KV_CLIENT_ID  service-principal / app registration client id
-      #   AZ_KV_SECRET     service-principal client secret
-      #   AZ_KV_CERT       certificate name inside the vault
-      #   AZ_TENANT        Entra tenant id
-      # Optional: AZ_TIMESTAMP_URL (defaults to DigiCert's RFC-3161 server;
-      # use http://timestamp.acs.microsoft.com for Azure Trusted Signing).
-      #
-      # Absent secrets → skip with a loud warning so forks and dry runs still
-      # build. Present secrets → any failure fails the job.
-      - name: Code-sign application binary
-        shell: pwsh
-        working-directory: fincept-qt
+      # Switched on by the repository secret SIGNPATH_API_TOKEN and the variables
+      #   SIGNPATH_ORGANIZATION_ID   from the SignPath organization page
+      #   SIGNPATH_SIGNING_POLICY    test-signing, later release-signing
+      # A tag never uses the test certificate: Windows trusts it nowhere. Try it with "Run workflow".
+      # After the first signed release every release has to be signed: the terminal then refuses an
+      # update that is not (UpdateInstaller_win.cpp).
+      - name: Is this build signed?
+        id: signing
+        shell: bash
         env:
-          AZ_KV_URL: ${{ secrets.AZ_KV_URL }}
-          AZ_KV_CLIENT_ID: ${{ secrets.AZ_KV_CLIENT_ID }}
-          AZ_KV_SECRET: ${{ secrets.AZ_KV_SECRET }}
-          AZ_KV_CERT: ${{ secrets.AZ_KV_CERT }}
-          AZ_TENANT: ${{ secrets.AZ_TENANT }}
-          AZ_TIMESTAMP_URL: ${{ secrets.AZ_TIMESTAMP_URL }}
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -nE 's/^project\(FinceptTerminal VERSION ([0-9.]+).*/\1/p' fincept-qt/CMakeLists.txt)"
+          [ -n "$VERSION" ] || { echo "::error::no version in CMakeLists.txt"; exit 1; }
+          on=false
+          if [ -n "$TOKEN" ] && [ -n "$ORGANIZATION" ] && [ -n "$POLICY" ]; then
+            on=true
+            if [ "$GITHUB_REF_TYPE" = tag ] && [ "$POLICY" != release-signing ]; then
+              on=false
+              echo "::warning::SIGNPATH_SIGNING_POLICY is $POLICY: a release is not signed with the test certificate"
+            fi
+          fi
+          if [ "$on" = false ]; then
+            echo "::warning::The Windows program and its installer are NOT signed: SmartScreen will warn every user"
+            echo "### :warning: The Windows installer is not signed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          { echo "on=$on"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
+
+      - name: Hand over the program
+        id: unsigned-program
+        if: steps.signing.outputs.on == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-program
+          path: fincept-qt/build/Release/${{ env.APP_NAME }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the program (waits for the approval)
+        if: steps.signing.outputs.on == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: FinceptTerminal
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: application
+          github-artifact-id: ${{ steps.unsigned-program.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: fincept-qt/build/signed-program
+          parameters: |
+            version: "${{ steps.signing.outputs.version }}"
+
+      - name: Put the signed program in its place
+        if: steps.signing.outputs.on == 'true'
+        shell: pwsh
+        working-directory: fincept-qt/build
+        env:
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $secrets = @($env:AZ_KV_URL, $env:AZ_KV_CLIENT_ID, $env:AZ_KV_SECRET, $env:AZ_KV_CERT, $env:AZ_TENANT)
-          if ($secrets | Where-Object { [string]::IsNullOrWhiteSpace($_) }) {
-            Write-Host "::warning::==================== WINDOWS BUILD IS UNSIGNED ===================="
-            Write-Host "::warning::Code-signing secrets (AZ_KV_URL / AZ_KV_CLIENT_ID / AZ_KV_SECRET /"
-            Write-Host "::warning::AZ_KV_CERT / AZ_TENANT) are not set, so FinceptTerminal.exe and the"
-            Write-Host "::warning::installer will NOT be signed. Every user will hit a SmartScreen"
-            Write-Host "::warning::'unknown publisher' warning. Do not publish this as a real release."
-            Write-Host "::warning::=================================================================="
-            "FINCEPT_SIGNED=0" | Out-File -FilePath $env:GITHUB_ENV -Append
-            exit 0
-          }
-          $ts = if ([string]::IsNullOrWhiteSpace($env:AZ_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:AZ_TIMESTAMP_URL }
+          ../../.github/scripts/check_signature.ps1 "signed-program/${{ env.APP_NAME }}.exe" $env:POLICY
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item -Force "signed-program/${{ env.APP_NAME }}.exe" "Release/${{ env.APP_NAME }}.exe"
 
-          dotnet tool install --global AzureSignTool
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::AzureSignTool install failed"; exit 1 }
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-
-          # Every bundled binary that has no signature yet: our own outputs plus the
-          # vcpkg OpenSSL DLLs and yt-dlp. Smart App Control refuses to load an
-          # unsigned DLL even into a signed exe (#424). Binaries that arrive signed
-          # (Qt, the VC++ runtime) keep their upstream signature.
-          function Get-UnsignedBinary {
-            Get-ChildItem 'build/Release' -Recurse -File -Include *.exe, *.dll |
-              Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'NotSigned' } |
-              ForEach-Object { $_.FullName }
-          }
-          $targets = @(Get-UnsignedBinary)
-
-          foreach ($t in $targets) {
-            Write-Host "Signing $t"
-            azuresigntool sign `
-              -kvu $env:AZ_KV_URL -kvi $env:AZ_KV_CLIENT_ID -kvs $env:AZ_KV_SECRET `
-              -kvc $env:AZ_KV_CERT -kvt $env:AZ_TENANT `
-              -tr $ts -td sha256 -fd sha256 -v $t
-            if ($LASTEXITCODE -ne 0) { Write-Host "::error::Signing failed for $t"; exit 1 }
-          }
-          $left = @(Get-UnsignedBinary)
-          if ($left) { Write-Host "::error::Still unsigned: $($left -join ', ')"; exit 1 }
-          "FINCEPT_SIGNED=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # The installer gets its details (name, version) from the Qt template it is made of;
+          # SignPath only signs files that carry them.
+          $rcedit = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+          Invoke-WebRequest 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $rcedit
+          if ((Get-FileHash $rcedit -Algorithm SHA256).Hash -ne '3E7801DB1A5EDBEC91B49A24A094AAD776CB4515488EA5A4CA2289C400EADE2A') { throw 'rcedit is not the file it was' }
+          $version = '${{ steps.signing.outputs.version }}'
+          & $rcedit (Join-Path $env:QT_IFW_DIR 'bin/installerbase.exe') `
+            --set-version-string ProductName 'Fincept Terminal' `
+            --set-version-string FileDescription 'Fincept Terminal Setup' `
+            --set-version-string CompanyName 'Fincept Corporation' `
+            --set-version-string LegalCopyright 'Copyright (C) Fincept Corporation. AGPL-3.0-or-later.' `
+            --set-product-version $version --set-file-version $version
+          if ($LASTEXITCODE -ne 0) { throw 'the installer template could not be given its details' }
 
       # ── Generate Installer ────────────────────────────────────────────────
       - name: Generate Installer (CPack IFW)
@@ -606,58 +625,47 @@ jobs:
           cpack -G IFW -C ${{ env.BUILD_TYPE }} --verbose
           ls -lh ${{ env.APP_NAME }}-*-setup* 2>/dev/null || ls -lh *.exe 2>/dev/null || true
 
-      # ── Authenticode sign the installer + verify the signature ────────────
-      # The installer is the file users actually download, so it needs its own
-      # signature (the signed payload inside is invisible to SmartScreen until
-      # after extraction). `signtool verify /pa` is the gate: when signing was
-      # supposed to happen it must succeed, and when it was skipped the run
-      # says so loudly in the job summary so an unsigned build can't ship
-      # unnoticed.
-      - name: Code-sign installer + verify
+      # ── Sign the installer ────────────────────────────────────────────────
+      # The file users download needs a signature of its own: Windows does not look inside it.
+      - name: Hand over the installer
+        id: unsigned-installer
+        if: steps.signing.outputs.on == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-installer
+          path: fincept-qt/build/${{ env.APP_NAME }}-${{ steps.signing.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the installer (waits for the approval)
+        if: steps.signing.outputs.on == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: FinceptTerminal
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: fincept-qt/build/signed-installer
+          parameters: |
+            version: "${{ steps.signing.outputs.version }}"
+
+      # What follows installs and uploads this file: the check of its contents runs on the signed one.
+      - name: Put the signed installer in its place
+        if: steps.signing.outputs.on == 'true'
         shell: pwsh
         working-directory: fincept-qt/build
         env:
-          AZ_KV_URL: ${{ secrets.AZ_KV_URL }}
-          AZ_KV_CLIENT_ID: ${{ secrets.AZ_KV_CLIENT_ID }}
-          AZ_KV_SECRET: ${{ secrets.AZ_KV_SECRET }}
-          AZ_KV_CERT: ${{ secrets.AZ_KV_CERT }}
-          AZ_TENANT: ${{ secrets.AZ_TENANT }}
-          AZ_TIMESTAMP_URL: ${{ secrets.AZ_TIMESTAMP_URL }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Get-ChildItem -Filter "${{ env.APP_NAME }}-*-windows-x64-setup.exe" | Select-Object -First 1
-          if (-not $setup) { Write-Host "::error::installer not found for signing"; exit 1 }
-
-          # signtool ships with the Windows SDK; pick the newest x64 build.
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-                      Sort-Object FullName -Descending | Select-Object -First 1
-
-          if ($env:FINCEPT_SIGNED -ne '1') {
-            Write-Host "::warning::Installer $($setup.Name) is UNSIGNED (no code-signing secrets configured)."
-            "### :warning: Windows installer is UNSIGNED" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            "``$($setup.Name)`` was built without Authenticode signing — users will see a SmartScreen 'unknown publisher' block. Configure the AZ_KV_* / AZ_TENANT secrets before publishing." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            exit 0
-          }
-
-          $ts = if ([string]::IsNullOrWhiteSpace($env:AZ_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:AZ_TIMESTAMP_URL }
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          Write-Host "Signing installer: $($setup.Name)"
-          azuresigntool sign `
-            -kvu $env:AZ_KV_URL -kvi $env:AZ_KV_CLIENT_ID -kvs $env:AZ_KV_SECRET `
-            -kvc $env:AZ_KV_CERT -kvt $env:AZ_TENANT `
-            -tr $ts -td sha256 -fd sha256 -v $setup.FullName
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Installer signing failed"; exit 1 }
-
-          if (-not $signtool) { Write-Host "::error::signtool.exe not found — cannot verify the signature"; exit 1 }
-          Write-Host "Verifying with: $($signtool.FullName) verify /pa /v"
-          & $signtool.FullName verify /pa /v $setup.FullName
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::signtool verify /pa FAILED — the installer is not trusted by the Authenticode policy"; exit 1 }
-
-          # The exe inside the payload was signed before cpack — prove it, so a
-          # signed installer can never ship an unsigned application binary.
-          & $signtool.FullName verify /pa /v (Join-Path (Get-Location) 'Release\FinceptTerminal.exe')
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::signtool verify /pa FAILED for the packaged FinceptTerminal.exe"; exit 1 }
-          Write-Host "Installer + application signatures verified."
+          $name = '${{ env.APP_NAME }}-${{ steps.signing.outputs.version }}-windows-x64-setup.exe'
+          ../../.github/scripts/check_signature.ps1 "signed-installer/$name" $env:POLICY
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item -Force "signed-installer/$name" $name
 
       # ── Validate installer PAYLOAD (not just the stage dir) ───────────────
       # The smoke test above runs against build/Release — the *staged* dir,
@@ -3401,6 +3409,8 @@ jobs:
             - macOS 13+ (Apple Silicon)
 
             See the [README](https://github.com/Fincept-Corporation/FinceptTerminal#readme) for full installation instructions.
+
+            [Code signing policy](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/docs/CODE_SIGNING_POLICY.md)
           files: |
             dist/windows/**
             dist/linux/**

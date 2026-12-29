@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "application": the program itself, before it goes into the installer.
+     Only what is built from this repository is signed. Qt, OpenSSL, yt-dlp and other upstream files keep
+     the signature, or the lack of one, they come with. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="FinceptTerminal.exe" product-name="Fincept Terminal" product-version="${version}"
+             file-version="${version}" company-name="Fincept Corporation" original-filename="FinceptTerminal.exe">
+      <authenticode-sign description="Fincept Terminal" description-url="https://finceptterminal.ai" />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
